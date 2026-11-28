@@ -52,6 +52,14 @@
         "blocker": "Live admin OAuth acceptance requires the #34 fixture owner to finish or hand off its pending Railway Start Command patch.",
         "checkpoint": "https://github.com/rahulshahepic/AgentCollab/issues/36#issuecomment-7243955171"
       }
+    },
+    "51": {
+      "owner": "colombo-muse-google-sign-in-20261128",
+      "batch": "issue-51-google-sign-in",
+      "mode": "manual",
+      "branch": "claude/google-sign-in",
+      "pr": null,
+      "expires_at": null
     }
   }
 }
