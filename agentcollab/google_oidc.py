@@ -1,169 +1,167 @@
 """Google OpenID Connect sign-in for the staging pilot.
 
-The authorization code flow with PKCE runs against Google's fixed endpoints.
-ID tokens are verified against Google's JWKS with the cryptography library:
-signature, issuer, audience, expiry and nonce are all checked before any
-account is touched. The account key is the validated issuer and subject, and
-the verified email is what pilot invite matching uses.
+The protocol runs through Google's own client libraries:
+google-auth-oauthlib builds the authorization request and exchanges the
+code, and google-auth verifies the ID token against Google's signing
+certs (signature, issuer, audience, expiry). This module owns the two
+things the libraries do not:
+
+- The sign-in transaction is bound to the browser that started it. The
+  login route sets a short-lived binding cookie and only a digest of it
+  is stored with the transaction, so a callback presented by a different
+  browser cannot mint a session.
+- The validated issuer + subject is the account key. A subject is bound
+  to exactly one internal pilot account. Verified email is used only to
+  match a pilot invite for a first enrollment, or to complete an
+  explicit linking step started by an already signed-in account.
 """
 
-import json
-from base64 import urlsafe_b64decode, urlsafe_b64encode
-from hashlib import sha256
-from secrets import token_urlsafe
-from time import time
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from __future__ import annotations
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-from cryptography.hazmat.primitives.hashes import SHA256
+import secrets
+from hmac import compare_digest
+from time import time
+
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+from google_auth_oauthlib.flow import Flow
 
 from .accounts import TOKEN, digest
 
-ISSUER = "https://accounts.google.com"
-AUTHORIZATION_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-TOKEN_URL = "https://oauth2.googleapis.com/token"
-JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
-STATE_SECONDS = 10 * 60
+AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
+STATE_SECONDS = 600
 
 
 class GoogleSignInError(ValueError):
-    """A failed Google sign-in step with no detail worth showing the caller."""
-
-
-def fetch_json(url, data=None):
-    """One bounded JSON request. Tests replace this function."""
-    body = urlencode(data).encode() if data is not None else None
-    request = Request(url, data=body, headers={"User-Agent": "AgentCollab staging sign-in"})
-    with urlopen(request, timeout=10) as response:
-        if response.status != 200:
-            raise GoogleSignInError("Google sign-in is unavailable")
-        return json.loads(response.read(65536))
-
-
-def _b64url_decode(value):
-    return urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def _b64url_encode(raw):
-    return urlsafe_b64encode(raw).rstrip(b"=").decode()
+    """A Google sign-in attempt failed; the message is safe to log."""
 
 
 class GoogleSignIn:
-    def __init__(self, store, client_id, client_secret, redirect_uri):
+    def __init__(self, store, *, client_id, client_secret, redirect_uri):
         self.store = store
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
-        with store.session() as db:
-            db.executescript("""
+        with self.store.session(write=True) as db:
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS google_login_states (
-                    digest TEXT PRIMARY KEY, nonce TEXT NOT NULL,
-                    verifier TEXT NOT NULL, target TEXT NOT NULL, expires REAL NOT NULL
-                );
+                    digest TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL,
+                    target TEXT NOT NULL, link_email TEXT NOT NULL DEFAULT '',
+                    bind_digest TEXT NOT NULL, expires REAL NOT NULL
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS google_identities (
-                    subject TEXT PRIMARY KEY, email TEXT NOT NULL
-                );
+                    subject TEXT PRIMARY KEY, email TEXT NOT NULL, pilot_email TEXT NOT NULL
+                )
             """)
 
-    def begin(self, target):
-        state = token_urlsafe(32)
-        nonce = token_urlsafe(32)
-        verifier = token_urlsafe(48)
-        challenge = _b64url_encode(sha256(verifier.encode()).digest())
+    def _flow(self, verifier=None):
+        flow = Flow.from_client_config(
+            {"web": {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "auth_uri": AUTHORIZATION_ENDPOINT,
+                "token_uri": TOKEN_ENDPOINT,
+            }},
+            scopes=SCOPES,
+            redirect_uri=self.redirect_uri,
+        )
+        if verifier is not None:
+            flow.code_verifier = verifier
+        return flow
+
+    def begin(self, target, *, link_email=""):
+        """Start a transaction; returns (authorization URL, binding token)."""
+        state = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(48)
+        binding = secrets.token_urlsafe(32)
         with self.store.session(write=True) as db:
             db.execute("DELETE FROM google_login_states WHERE expires <= ?", (time(),))
-            db.execute("INSERT INTO google_login_states VALUES (?, ?, ?, ?, ?)",
-                       (digest(state), nonce, verifier, target, time() + STATE_SECONDS))
-        query = urlencode({
-            "client_id": self.client_id, "redirect_uri": self.redirect_uri,
-            "response_type": "code", "scope": "openid email", "state": state,
-            "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256",
-            "access_type": "online", "prompt": "select_account",
-        })
-        return f"{AUTHORIZATION_URL}?{query}"
-
-    def complete(self, state, code):
-        """Exchange the callback code and return (claims, target)."""
-        if not TOKEN.fullmatch(state) or not 1 <= len(code) <= 2048:
-            raise GoogleSignInError("Google sign-in failed")
-        with self.store.session(write=True) as db:
-            row = db.execute("SELECT nonce, verifier, target FROM google_login_states "
-                             "WHERE digest = ? AND expires > ?", (digest(state), time())).fetchone()
-            db.execute("DELETE FROM google_login_states WHERE digest = ?", (digest(state),))
-        if row is None:
-            raise GoogleSignInError("Google sign-in failed")
-        try:
-            tokens = fetch_json(TOKEN_URL, {
-                "code": code, "client_id": self.client_id, "client_secret": self.client_secret,
-                "redirect_uri": self.redirect_uri, "grant_type": "authorization_code",
-                "code_verifier": row["verifier"],
-            })
-        except GoogleSignInError:
-            raise
-        except Exception as exc:
-            raise GoogleSignInError("Google sign-in failed") from exc
-        id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
-        if not isinstance(id_token, str):
-            raise GoogleSignInError("Google sign-in failed")
-        return self.validate(id_token, row["nonce"]), row["target"]
-
-    def validate(self, id_token, nonce):
-        parts = id_token.split(".")
-        if len(parts) != 3:
-            raise GoogleSignInError("Google sign-in failed")
-        try:
-            header = json.loads(_b64url_decode(parts[0]))
-            claims = json.loads(_b64url_decode(parts[1]))
-            signature = _b64url_decode(parts[2])
-        except Exception as exc:
-            raise GoogleSignInError("Google sign-in failed") from exc
-        if header.get("alg") != "RS256" or not header.get("kid"):
-            raise GoogleSignInError("Google sign-in failed")
-        try:
-            keys = fetch_json(JWKS_URL).get("keys", [])
-        except Exception as exc:
-            raise GoogleSignInError("Google sign-in failed") from exc
-        jwk = next((key for key in keys if key.get("kid") == header["kid"]), None)
-        if jwk is None:
-            raise GoogleSignInError("Google sign-in failed")
-        try:
-            numbers = RSAPublicNumbers(
-                int.from_bytes(_b64url_decode(jwk["e"]), "big"),
-                int.from_bytes(_b64url_decode(jwk["n"]), "big"),
+            db.execute(
+                "INSERT INTO google_login_states VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (digest(state), nonce, verifier, target, link_email,
+                 digest(binding), time() + STATE_SECONDS),
             )
-            numbers.public_key().verify(signature, f"{parts[0]}.{parts[1]}".encode(),
-                                        PKCS1v15(), SHA256())
-        except InvalidSignature as exc:
-            raise GoogleSignInError("Google sign-in failed") from exc
+        url, _ = self._flow(verifier).authorization_url(
+            access_type="online",
+            prompt="select_account",
+            state=state,
+            nonce=nonce,
+        )
+        return url, binding
+
+    def fetch_id_token(self, code, verifier):
+        """Exchange the code through Google's client library."""
+        flow = self._flow(verifier)
+        try:
+            flow.fetch_token(code=code)
         except Exception as exc:
             raise GoogleSignInError("Google sign-in failed") from exc
-        now = time()
-        email = claims.get("email", "")
-        verified = claims.get("email_verified")
-        if (claims.get("iss") not in {ISSUER, "accounts.google.com"}
-                or claims.get("aud") != self.client_id
-                or not isinstance(claims.get("exp"), (int, float)) or claims["exp"] <= now
-                or claims.get("nonce") != nonce
-                or not claims.get("sub")
-                or not isinstance(email, str) or "@" not in email
-                or verified is not True and verified != "true"):
+        token = getattr(flow.credentials, "id_token", None)
+        if not token:
             raise GoogleSignInError("Google sign-in failed")
-        return {"subject": claims["sub"], "email": email.strip().lower()}
+        return token
 
-    def resolve_email(self, subject, email):
-        """Bind issuer and subject to one pilot email.
+    def verify_id_token(self, token):
+        """Validate the ID token with google-auth (signature and claims)."""
+        try:
+            return google_id_token.verify_oauth2_token(
+                token, google_requests.Request(), self.client_id
+            )
+        except Exception as exc:
+            raise GoogleSignInError("Google sign-in failed") from exc
 
-        The first verified email seen for a subject becomes its binding. A
-        later sign-in must present the same email, so a Google account can
-        never drift onto a different pilot account by changing its address.
+    def complete(self, state, code, binding):
+        """Finish a transaction; returns (claims, target, link_email).
+
+        claims is {"subject": ..., "email": ...} with a verified email.
         """
+        if not TOKEN.fullmatch(state or "") or not TOKEN.fullmatch(binding or ""):
+            raise GoogleSignInError("Google sign-in failed")
+        if not code or len(code) > 2048:
+            raise GoogleSignInError("Google sign-in failed")
         with self.store.session(write=True) as db:
-            row = db.execute("SELECT email FROM google_identities WHERE subject = ?",
-                             (subject,)).fetchone()
+            row = db.execute(
+                "SELECT nonce, verifier, target, link_email, bind_digest, expires"
+                " FROM google_login_states WHERE digest = ?",
+                (digest(state),),
+            ).fetchone()
             if row is not None:
-                return row["email"] if row["email"] == email else None
-            db.execute("INSERT INTO google_identities VALUES (?, ?)", (subject, email))
-        return email
+                db.execute("DELETE FROM google_login_states WHERE digest = ?", (digest(state),))
+        if row is None or row["expires"] <= time():
+            raise GoogleSignInError("Google sign-in failed")
+        if not compare_digest(digest(binding), row["bind_digest"]):
+            raise GoogleSignInError("Google sign-in failed")
+        claims = self.verify_id_token(self.fetch_id_token(code, row["verifier"]))
+        if claims.get("nonce") != row["nonce"]:
+            raise GoogleSignInError("Google sign-in failed")
+        subject = claims.get("sub")
+        email = str(claims.get("email") or "").strip().lower()
+        if not subject or not email or claims.get("email_verified") not in (True, "true"):
+            raise GoogleSignInError("Google sign-in failed")
+        return {"subject": subject, "email": email}, row["target"], row["link_email"]
+
+    def lookup(self, subject):
+        """The pilot account a Google subject is bound to, if any."""
+        with self.store.session() as db:
+            row = db.execute(
+                "SELECT pilot_email FROM google_identities WHERE subject = ?", (subject,)
+            ).fetchone()
+        return row["pilot_email"] if row else None
+
+    def bind(self, subject, email, pilot_email):
+        """Bind a subject to a pilot account. A subject never rebinds."""
+        with self.store.session(write=True) as db:
+            row = db.execute(
+                "SELECT pilot_email FROM google_identities WHERE subject = ?", (subject,)
+            ).fetchone()
+            if row is not None:
+                return row["pilot_email"] == pilot_email
+            db.execute(
+                "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, pilot_email)
+            )
+        return True

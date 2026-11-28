@@ -189,34 +189,59 @@ class PilotAccounts:
         db.execute("INSERT INTO pilot_sessions VALUES (?, ?, ?)", (digest(token), email, now + SESSION_SECONDS))
         return token
 
-    def authenticate_google(self, email):
-        """Session for a Google-verified pilot email, enrolling on first use.
+    def account_exists(self, email):
+        email = email.strip().lower()
+        with self.store.session() as db:
+            return db.execute(
+                "SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)
+            ).fetchone() is not None
 
-        The caller has already validated the Google ID token and bound its
-        subject to this email. Enrollment by verified email is the pilot
-        invite match, so an allowlisted address gets its account on first
-        sign-in with an unusable random password hash. Password sign-in for
-        such an account stays impossible until a reset link sets one.
+    def enroll_google(self, email):
+        """Create the account for a first Google enrollment.
+
+        The caller has validated the Google ID token, and the verified
+        email matching the pilot allowlist is the invite match. The
+        account gets an unusable random password hash, so password
+        sign-in stays impossible until a reset link sets one. Returns
+        False when the address is not allowlisted.
         """
         email = email.strip().lower()
         if email not in self.allowed_emails:
+            return False
+        if self.account_exists(email):
+            return True
+        if not PASSWORD_WORK.acquire(blocking=False):
+            return False
+        try:
+            password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
+        finally:
+            PASSWORD_WORK.release()
+        with self.store.session(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO pilot_accounts VALUES (?, ?, ?)",
+                       (email, f"pilot-{uuid4()}", password_hash))
+        return self.account_exists(email)
+
+    def create_session(self, email):
+        """New pilot session for an existing account, without a password.
+
+        Only for callers that established identity another way (a bound
+        Google subject). Never enrolls.
+        """
+        email = email.strip().lower()
+        if email not in self.allowed_emails or not self.account_exists(email):
+            return None
+        with self.store.session(write=True) as db:
+            return self._new_session(db, email)
+
+    def session_email(self, token):
+        if not TOKEN.fullmatch(token or ""):
             return None
         with self.store.session() as db:
-            exists = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-        if not exists:
-            if not PASSWORD_WORK.acquire(blocking=False):
-                return None
-            try:
-                password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
-            finally:
-                PASSWORD_WORK.release()
-            with self.store.session(write=True) as db:
-                db.execute("INSERT OR IGNORE INTO pilot_accounts VALUES (?, ?, ?)",
-                           (email, f"pilot-{uuid4()}", password_hash))
-        with self.store.session(write=True) as db:
-            if not db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone():
-                return None
-            return self._new_session(db, email)
+            row = db.execute(
+                "SELECT email FROM pilot_sessions WHERE digest = ? AND expires > ?",
+                (digest(token), time()),
+            ).fetchone()
+        return row["email"] if row and row["email"] in self.allowed_emails else None
 
     def workspace(self, token):
         if not TOKEN.fullmatch(token):

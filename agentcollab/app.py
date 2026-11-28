@@ -29,6 +29,8 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
+
+GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .events import InboxEvents
@@ -170,9 +172,11 @@ def page(section, body, *, status=200, extra_headers=None):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, can_invite=False):
+def activity_page(store, workspace, *, can_sign_out=False, can_invite=False, can_link_google=False):
     transactions = store.activity(workspace)
     sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
+    if can_link_google:
+        sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
     if can_invite:
         sign_out = '<p><a href="/pilot/invitations">Invite a pilot tester</a></p>' + sign_out
     if not transactions:
@@ -263,8 +267,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     if staging and (staging.local_accounts or staging.owner_setup_code):
         accounts = OwnerAccounts(store, staging.owner_setup_code, staging.owner_setup_expires)
     pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
-    google = (GoogleSignIn(store, staging.google_client_id, staging.google_client_secret,
-                           f"{staging.origin}/auth/google/callback")
+    google = (GoogleSignIn(store, client_id=staging.google_client_id,
+                           client_secret=staging.google_client_secret,
+                           redirect_uri=f"{staging.origin}/auth/google/callback")
               if staging and staging.google_sign_in and pilot else None)
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
@@ -314,7 +319,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def activity(request: Request):
         current = workspace(request)
         return activity_page(store, current, can_sign_out=accounts is not None,
-                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE)
+                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE,
+                             can_link_google=google is not None and current != STAGING_WORKSPACE)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -482,19 +488,51 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                     f'<button type="submit">{heading}</button></form>{recover}', status=400 if error else 200)
 
     def google_session(claims):
-        email = google.resolve_email(claims["subject"], claims["email"])
-        return pilot.authenticate_google(email) if email else None
+        """Pilot session for a validated Google identity.
+
+        The subject is the account key. A bound subject signs straight
+        into its account. An unbound subject may enroll only when its
+        verified email matches the pilot allowlist and no account exists
+        for that email yet; an existing account is never taken over by
+        email alone and must be linked explicitly while signed in.
+        """
+        bound = google.lookup(claims["subject"])
+        if bound is not None:
+            return pilot.create_session(bound)
+        email = claims["email"]
+        if email not in pilot.allowed_emails or pilot.account_exists(email):
+            return None
+        if not pilot.enroll_google(email):
+            return None
+        if not google.bind(claims["subject"], email, email):
+            return None
+        return pilot.create_session(email)
+
+    def google_link(claims, link_email, session_token):
+        """Complete an explicit linking step for a signed-in account."""
+        current = pilot.session_email(session_token)
+        if current is None or current != link_email:
+            return False
+        return google.bind(claims["subject"], claims["email"], link_email)
 
     async def google_login(request: Request):
         target = return_path(request.query_params.get("next", "/"))
-        url = await run_in_threadpool(google.begin, target)
-        return RedirectResponse(url, status_code=303, headers={
+        link_email = ""
+        if pilot is not None:
+            link_email = await run_in_threadpool(
+                pilot.session_email, request.cookies.get(SESSION_COOKIE, "")) or ""
+        url, binding = await run_in_threadpool(google.begin, target, link_email=link_email)
+        response = RedirectResponse(url, status_code=303, headers={
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         })
+        response.set_cookie(GOOGLE_BIND_COOKIE, binding, max_age=600, secure=True,
+                            httponly=True, samesite="lax")
+        return response
 
     async def google_callback(request: Request):
         failure = RedirectResponse("/pilot/login", status_code=303,
                                    headers={"Cache-Control": "no-store"})
+        failure.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True, samesite="lax")
         peer = staging.browser_peer(request)
         if await run_in_threadpool(limits.consume, "/auth/google/callback", peer,
                                    ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL):
@@ -503,10 +541,22 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         state = request.query_params.get("state", "")
         if "error" in request.query_params or not code or not state:
             return failure
+        binding = request.cookies.get(GOOGLE_BIND_COOKIE, "")
         try:
-            claims, target = await run_in_threadpool(google.complete, state, code)
+            claims, target, link_email = await run_in_threadpool(
+                google.complete, state, code, binding)
         except GoogleSignInError:
             return failure
+        if link_email:
+            linked = await run_in_threadpool(
+                google_link, claims, link_email, request.cookies.get(SESSION_COOKIE, ""))
+            if not linked:
+                return failure
+            response = RedirectResponse(return_path(target), status_code=303,
+                                        headers={"Cache-Control": "no-store"})
+            response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
+                                   samesite="lax")
+            return response
         token = await run_in_threadpool(google_session, claims)
         if token is None:
             return failure
@@ -514,6 +564,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                                     headers={"Cache-Control": "no-store"})
         response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
                             httponly=True, samesite="lax")
+        response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
+                               samesite="lax")
         return response
 
     async def account_logout(request: Request):

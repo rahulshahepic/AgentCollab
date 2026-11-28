@@ -1,6 +1,6 @@
 import json
 import unittest
-from base64 import urlsafe_b64encode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
@@ -12,9 +12,8 @@ from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.hashes import SHA256
 from starlette.testclient import TestClient
 
-import agentcollab.google_oidc as google_module
 from agentcollab.app import create_app
-from agentcollab.google_oidc import JWKS_URL, TOKEN_URL, GoogleSignIn, GoogleSignInError
+from agentcollab.google_oidc import GoogleSignIn, GoogleSignInError
 from agentcollab.staging import StagingConfig
 from agentcollab.store import Store
 
@@ -26,151 +25,191 @@ def b64url(raw):
     return urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
+def b64decode(text):
+    return urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
 class FakeGoogle:
-    """Signs ID tokens with a throwaway key and serves Google's endpoints."""
+    """Stands in for Google's client-library seams with a throwaway key.
+
+    fetch_id_token returns an ID token signed here; verify_id_token does
+    locally what google-auth does against Google's certs (signature,
+    issuer, audience, expiry), so validation failures stay covered.
+    """
 
     def __init__(self):
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        numbers = self.key.public_key().public_numbers()
-        self.jwks = {"keys": [{
-            "kty": "RSA", "kid": "fake-key", "alg": "RS256", "use": "sig",
-            "n": b64url(numbers.n.to_bytes((numbers.n.bit_length() + 7) // 8, "big")),
-            "e": b64url(numbers.e.to_bytes((numbers.e.bit_length() + 7) // 8, "big")),
-        }]}
-        self.claims = {}
-        self.verifier = None
+        self.nonce = ""
+        self.overrides = {}
 
     def id_token(self, **overrides):
         claims = {
             "iss": "https://accounts.google.com", "aud": CLIENT_ID,
             "sub": "google-subject-1", "email": EMAILS[0], "email_verified": True,
-            "exp": int(time()) + 600, "iat": int(time()), "nonce": "",
+            "exp": int(time()) + 600, "iat": int(time()), "nonce": self.nonce,
         }
+        claims.update(self.overrides)
         claims.update(overrides)
-        self.claims = claims
         header = b64url(json.dumps({"alg": "RS256", "kid": "fake-key", "typ": "JWT"}).encode())
         payload = b64url(json.dumps(claims).encode())
         signature = self.key.sign(f"{header}.{payload}".encode(), PKCS1v15(), SHA256())
         return f"{header}.{payload}.{b64url(signature)}"
 
-    def fetch(self, url, data=None):
-        if url == JWKS_URL:
-            return self.jwks
-        if url == TOKEN_URL:
-            self.verifier = data["code_verifier"]
-            return {"id_token": self.id_token(nonce=self.nonce)}
-        raise AssertionError(f"unexpected URL {url}")
+    def fetch_id_token(self, code, verifier):
+        if not code or not verifier:
+            raise GoogleSignInError("Google sign-in failed")
+        return self.id_token()
+
+    def verify_id_token(self, token):
+        try:
+            header, payload, signature = token.split(".")
+            self.key.public_key().verify(
+                b64decode(signature), f"{header}.{payload}".encode(), PKCS1v15(), SHA256())
+            claims = json.loads(b64decode(payload))
+        except Exception as exc:
+            raise GoogleSignInError("Google sign-in failed") from exc
+        if claims.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
+            raise GoogleSignInError("Google sign-in failed")
+        if claims.get("aud") != CLIENT_ID or claims.get("exp", 0) <= time():
+            raise GoogleSignInError("Google sign-in failed")
+        return claims
 
 
 class GoogleSignInTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.store = Store(Path(directory) / "app.sqlite3")
-        self.google = GoogleSignIn(self.store, CLIENT_ID, "test-secret",
-                                   "https://pilot.example.test/auth/google/callback")
+        self.google = GoogleSignIn(self.store, client_id=CLIENT_ID, client_secret="test-secret",
+                                   redirect_uri="https://pilot.example.test/auth/google/callback")
         self.fake = FakeGoogle()
-        self.enterContext(patch.object(google_module, "fetch_json", self.fake.fetch))
+        self.enterContext(patch.object(GoogleSignIn, "fetch_id_token", self.fake.fetch_id_token))
+        self.enterContext(patch.object(GoogleSignIn, "verify_id_token", self.fake.verify_id_token))
 
-    def begin(self):
-        url = self.google.begin("/")
+    def begin(self, **kwargs):
+        url, binding = self.google.begin("/", **kwargs)
         query = parse_qs(urlsplit(url).query)
         self.fake.nonce = query["nonce"][0]
-        return query["state"][0], query
+        return query["state"][0], binding, query
 
     def test_authorization_url_carries_pkce_state_and_nonce(self):
-        _, query = self.begin()
+        _, _, query = self.begin()
         self.assertEqual(query["response_type"], ["code"])
-        self.assertEqual(query["scope"], ["openid email"])
+        self.assertEqual(query["scope"], ["openid https://www.googleapis.com/auth/userinfo.email"])
         self.assertEqual(query["code_challenge_method"], ["S256"])
         self.assertEqual(len(query["code_challenge"][0]), 43)
+        self.assertIn("nonce", query)
+        self.assertIn("state", query)
 
-    def test_complete_returns_claims_and_target(self):
-        state, _ = self.begin()
-        claims, target = self.google.complete(state, "fake-code")
+    def test_complete_returns_claims_target_and_no_link(self):
+        state, binding, _ = self.begin()
+        claims, target, link_email = self.google.complete(state, "fake-code", binding)
         self.assertEqual(claims, {"subject": "google-subject-1", "email": EMAILS[0]})
         self.assertEqual(target, "/")
+        self.assertEqual(link_email, "")
 
     def test_state_is_single_use(self):
-        state, _ = self.begin()
-        self.google.complete(state, "fake-code")
+        state, binding, _ = self.begin()
+        self.google.complete(state, "fake-code", binding)
         with self.assertRaises(GoogleSignInError):
-            self.google.complete(state, "fake-code")
+            self.google.complete(state, "fake-code", binding)
+
+    def test_callback_from_a_different_browser_is_rejected(self):
+        state, binding, _ = self.begin()
+        with self.assertRaises(GoogleSignInError):
+            self.google.complete(state, "fake-code", "x" * 43)
+        with self.assertRaises(GoogleSignInError):
+            self.google.complete(state, "fake-code", "")
 
     def test_wrong_audience_is_rejected(self):
-        state, _ = self.begin()
-        self.fake.id_token = lambda **kw: FakeGoogle.id_token(self.fake, aud="other-client", **kw)
+        state, binding, _ = self.begin()
+        self.fake.overrides = {"aud": "other-client"}
         with self.assertRaises(GoogleSignInError):
-            self.google.complete(state, "fake-code")
+            self.google.complete(state, "fake-code", binding)
 
     def test_expired_token_is_rejected(self):
-        state, _ = self.begin()
-        self.fake.id_token = lambda **kw: FakeGoogle.id_token(self.fake, exp=int(time()) - 10, **kw)
+        state, binding, _ = self.begin()
+        self.fake.overrides = {"exp": int(time()) - 10}
         with self.assertRaises(GoogleSignInError):
-            self.google.complete(state, "fake-code")
+            self.google.complete(state, "fake-code", binding)
 
     def test_unverified_email_is_rejected(self):
-        state, _ = self.begin()
-        self.fake.id_token = lambda **kw: FakeGoogle.id_token(self.fake, email_verified=False, **kw)
+        state, binding, _ = self.begin()
+        self.fake.overrides = {"email_verified": False}
         with self.assertRaises(GoogleSignInError):
-            self.google.complete(state, "fake-code")
+            self.google.complete(state, "fake-code", binding)
 
     def test_bad_signature_is_rejected(self):
-        state, _ = self.begin()
+        state, binding, _ = self.begin()
         original = self.fake.id_token
 
         def forged(**kw):
             token = original(**kw)
             head, payload, _ = token.split(".")
-            return f"{head}.{payload}.{b64url(b'0' * 256)}"
+            return f"{head}.{payload}.{b64url(bytes(256))}"
 
         self.fake.id_token = forged
         with self.assertRaises(GoogleSignInError):
-            self.google.complete(state, "fake-code")
+            self.google.complete(state, "fake-code", binding)
 
-    def test_subject_binding_never_drifts(self):
-        self.assertEqual(self.google.resolve_email("sub-1", EMAILS[0]), EMAILS[0])
-        self.assertEqual(self.google.resolve_email("sub-1", EMAILS[0]), EMAILS[0])
-        self.assertIsNone(self.google.resolve_email("sub-1", EMAILS[1]))
-        self.assertEqual(self.google.resolve_email("sub-2", EMAILS[1]), EMAILS[1])
+    def test_nonce_mismatch_is_rejected(self):
+        state, binding, _ = self.begin()
+        self.fake.nonce = "some-other-nonce"
+        with self.assertRaises(GoogleSignInError):
+            self.google.complete(state, "fake-code", binding)
+
+    def test_subject_binding_never_rebinds(self):
+        self.assertTrue(self.google.bind("sub-1", EMAILS[0], EMAILS[0]))
+        self.assertEqual(self.google.lookup("sub-1"), EMAILS[0])
+        self.assertFalse(self.google.bind("sub-1", EMAILS[0], EMAILS[1]))
+        self.assertEqual(self.google.lookup("sub-1"), EMAILS[0])
+        self.assertIsNone(self.google.lookup("sub-2"))
+
+
+def build_app(test, google_configured=True):
+    origin = "https://pilot.example.test"
+    directory = test.enterContext(TemporaryDirectory())
+    extra = {}
+    if google_configured:
+        extra = {"google_client_id": CLIENT_ID, "google_client_secret": "test-secret"}
+    config = StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", "A" * 43,
+                           int(time()) + 600, True, pilot_emails=EMAILS,
+                           resend_api_key="test-key", **extra)
+    return origin, create_app(config.database, 3000, staging=config)
+
+
+def google_patches(test, fake):
+    test.enterContext(patch.object(GoogleSignIn, "fetch_id_token", fake.fetch_id_token))
+    test.enterContext(patch.object(GoogleSignIn, "verify_id_token", fake.verify_id_token))
+
+
+def run_google_flow(test, client, fake, next_path="/agents"):
+    start = client.get(f"/auth/google/login?next={next_path}")
+    test.assertEqual(start.status_code, 303)
+    test.assertTrue(start.headers["location"].startswith("https://accounts.google.com/"))
+    query = parse_qs(urlsplit(start.headers["location"]).query)
+    fake.nonce = query["nonce"][0]
+    return client.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
 
 
 class GoogleWebTests(unittest.TestCase):
-    def build(self, google_configured=True):
-        origin = "https://pilot.example.test"
-        directory = self.enterContext(TemporaryDirectory())
-        extra = {}
-        if google_configured:
-            extra = {"google_client_id": CLIENT_ID, "google_client_secret": "test-secret"}
-        config = StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", "A" * 43,
-                               int(time()) + 600, True, pilot_emails=EMAILS,
-                               resend_api_key="test-key", **extra)
-        return origin, create_app(config.database, 3000, staging=config)
-
     def test_sign_in_pages_hide_google_until_configured(self):
-        origin, app = self.build(google_configured=False)
+        origin, app = build_app(self, google_configured=False)
         with TestClient(app, base_url=origin, follow_redirects=False) as client:
             self.assertNotIn("Sign in with Google", client.get("/pilot/login").text)
             self.assertEqual(client.get("/auth/google/login").status_code, 404)
 
     def test_google_round_trip_enrolls_and_signs_in(self):
-        origin, app = self.build()
+        origin, app = build_app(self)
         fake = FakeGoogle()
-        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch.object(
-            google_module, "fetch_json", fake.fetch
-        ):
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
                 "username": "owner", "password": "owner-password-12", "code": "A" * 43,
             }).status_code, 303)
-            login = guest.get("/pilot/login")
-            self.assertIn("Sign in with Google", login.text)
-            start = guest.get("/auth/google/login?next=/agents")
-            self.assertEqual(start.status_code, 303)
-            query = parse_qs(urlsplit(start.headers["location"]).query)
-            self.assertTrue(start.headers["location"].startswith("https://accounts.google.com/"))
-            fake.nonce = query["nonce"][0]
-            callback = guest.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
+            self.assertIn("Sign in with Google", guest.get("/pilot/login").text)
+            callback = run_google_flow(self, guest, fake)
             self.assertEqual(callback.status_code, 303)
             self.assertEqual(callback.headers["location"], "/agents")
             self.assertIn("agentcollab-session", callback.headers.get("set-cookie", ""))
@@ -181,17 +220,100 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(other.post("/pilot/login", headers={"Origin": origin}, data={
                 "email": EMAILS[0], "password": "whatever-12345",
             }).status_code, 400)
-            # A Google account outside the pilot allowlist is turned away.
-            fake.claims_email = EMAILS[1]
-            fake.id_token = lambda **kw: FakeGoogle.id_token(
-                fake, sub="google-subject-2", email="outside@example.test", **kw)
-            start = other.get("/auth/google/login")
+
+    def test_callback_in_a_different_browser_mints_no_session(self):
+        origin, app = build_app(self)
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
+                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
+            }).status_code, 303)
+            starter = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(starter.close)
+            start = starter.get("/auth/google/login?next=/agents")
             query = parse_qs(urlsplit(start.headers["location"]).query)
             fake.nonce = query["nonce"][0]
-            denied = other.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
-            self.assertEqual(denied.status_code, 303)
-            self.assertEqual(denied.headers["location"], "/pilot/login")
-            self.assertEqual(other.get("/agents").status_code, 303)
+            stranger = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(stranger.close)
+            callback = stranger.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
+            self.assertEqual(callback.status_code, 303)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertNotIn("agentcollab-session", callback.headers.get("set-cookie", ""))
+            self.assertEqual(stranger.get("/agents").status_code, 303)
+
+    def test_second_subject_cannot_inherit_an_existing_workspace(self):
+        origin, app = build_app(self)
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
+                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
+            }).status_code, 303)
+            first = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(first.close)
+            self.assertEqual(run_google_flow(self, first, fake).headers["location"], "/agents")
+            self.assertEqual(first.post("/agents", headers={"Origin": origin}, data={
+                "name": "First agent", "provider": "",
+            }).status_code, 303)
+            # A different Google subject presenting the same verified email
+            # is turned away instead of landing in the first workspace.
+            fake.overrides = {"sub": "google-subject-2"}
+            second = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(second.close)
+            callback = run_google_flow(self, second, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(second.get("/agents").status_code, 303)
+            self.assertIn("First agent", first.get("/agents").text)
+
+    def test_existing_password_account_needs_explicit_linking(self):
+        origin, app = build_app(self)
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            def post(client, path, **data):
+                return client.post(path, headers={"Origin": origin}, data=data)
+
+            self.assertEqual(post(owner, "/setup", username="owner",
+                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            member = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
+            _, _, invite = send.call_args.args
+            self.assertEqual(post(member, "/pilot/invite", code=invite,
+                                  password="member-password-12").status_code, 303)
+            # Google sign-in with the same email does not take the account over.
+            fake.overrides = {"sub": "google-subject-9"}
+            callback = run_google_flow(self, member, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            # Signed in with the password, the member links Google explicitly.
+            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
+                                  password="member-password-12").status_code, 303)
+            self.assertIn("Link Google account", member.get("/").text)
+            callback = run_google_flow(self, member, fake, next_path="/")
+            self.assertEqual(callback.headers["location"], "/")
+            # Now the bound subject signs straight into the same workspace.
+            self.assertEqual(post(member, "/logout").status_code, 303)
+            callback = run_google_flow(self, member, fake)
+            self.assertEqual(callback.headers["location"], "/agents")
+            self.assertEqual(member.get("/agents").status_code, 200)
+
+    def test_google_account_outside_allowlist_is_turned_away(self):
+        origin, app = build_app(self)
+        fake = FakeGoogle()
+        fake.overrides = {"sub": "google-subject-2", "email": "outside@example.test"}
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
+                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
+            }).status_code, 303)
+            guest = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(guest.close)
+            callback = run_google_flow(self, guest, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(guest.get("/agents").status_code, 303)
 
 
 class GoogleConfigTests(unittest.TestCase):
