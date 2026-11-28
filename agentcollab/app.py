@@ -125,8 +125,16 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
         return {"message_id": message_id, "conversation_id": conversation_id, "delivery": "stored"}
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
-    def read_inbox(message_id: str | None = None, cursor: str | None = None) -> dict[str, Any]:
-        """Read incoming messages and record that they were fetched. A reply needs no answer."""
+    def read_inbox(message_id: str | None = None, cursor: str | None = None,
+                   unread_only: bool = True) -> dict[str, Any]:
+        """Read incoming messages, newest first, and record that they were fetched.
+
+        By default only messages never fetched before are returned; pass
+        unread_only=false to page through everything. Each message has
+        fetched_at (the earlier fetch, or null if new) and, for a request,
+        replied and reply_id. Answer requests that are not yet replied with
+        reply_message; a message of type reply needs no answer.
+        """
         workspace, agent_id = caller()
         if limits:
             retry = limits.consume("inbox", agent_id, INBOX_REQUESTS_PER_AGENT, INBOX_REQUESTS_TOTAL)
@@ -134,7 +142,8 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
                 raise ToolError(f"Inbox rate limit reached. Retry in {retry} seconds.")
         if message_id is not None and cursor is not None:
             raise ToolError("Supply a message ID or a page cursor.")
-        return invoke(store.inbox, workspace, agent_id, message_id=message_id, cursor=cursor)
+        return invoke(store.inbox, workspace, agent_id, message_id=message_id, cursor=cursor,
+                      unread_only=unread_only and message_id is None)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
     def reply_message(message_id: str, text: str) -> dict[str, str]:

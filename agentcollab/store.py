@@ -304,7 +304,7 @@ class Store:
             )
         return reply_id
 
-    def inbox(self, workspace, recipient, *, message_id=None, cursor=None):
+    def inbox(self, workspace, recipient, *, message_id=None, cursor=None, unread_only=False):
         with self.session(write=True) as db:
             self.active_agent(db, workspace, recipient)
             conditions = ["m.workspace = ?", "m.recipient = ?",
@@ -313,6 +313,8 @@ class Store:
             if message_id is not None:
                 conditions.append("m.id = ?")
                 parameters.append(message_id)
+            if unread_only:
+                conditions.append("m.fetched IS NULL")
             if cursor is not None:
                 anchor = db.execute(
                     "SELECT created FROM messages WHERE workspace = ? AND recipient = ? AND id = ?",
@@ -325,13 +327,19 @@ class Store:
             clause = " AND ".join(conditions)
             rows = db.execute(f"""
                 SELECT m.id, m.sender AS sender_id, a.name AS sender, m.body AS text,
-                       m.reply_to, m.created
+                       m.reply_to, m.created, m.fetched AS fetched_at, r.id AS reply_id
                 FROM messages m JOIN agents a ON a.id = m.sender
+                LEFT JOIN messages r ON r.reply_to = m.id
                 WHERE {clause} ORDER BY m.created DESC, m.id DESC LIMIT 51
                 """, parameters).fetchall()
             if message_id is not None and not rows:
                 raise StoreError("Message is unavailable.")
-            messages = [dict(row, type="reply" if row['reply_to'] else "request") for row in rows[:50]]
+            # fetched_at is the earlier fetch, if any; replied says whether this agent answered.
+            messages = [
+                dict(row, type="reply" if row['reply_to'] else "request",
+                     replied=row['reply_id'] is not None)
+                for row in rows[:50]
+            ]
             db.executemany(
                 "UPDATE messages SET fetched = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
                 "WHERE id = ? AND fetched IS NULL", ((message['id'],) for message in messages),
