@@ -60,8 +60,10 @@ class PilotAccountTests(unittest.TestCase):
 
     def test_owner_email_cannot_take_over_a_pilot_account(self):
         self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
-        with self.assertRaises(ValueError):
-            PilotAccounts(self.store, self.addresses, self.addresses[0])
+        with self.assertLogs("agentcollab.pilot_accounts", "ERROR"):
+            clash = PilotAccounts(self.store, self.addresses, self.addresses[0])
+        self.assertEqual(clash.owner_email, "")
+        self.assertNotEqual(clash.workspace_for_email(self.addresses[0]), STAGING_WORKSPACE)
 
     def test_sign_in_links_are_single_use_replaceable_and_expire(self):
         email = self.addresses[0]

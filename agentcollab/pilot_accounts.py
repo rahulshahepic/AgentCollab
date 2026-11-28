@@ -6,6 +6,7 @@ pilot account in its own workspace. Everyone signs in the same way: an
 emailed one-time sign-in link, or a bound Google identity.
 """
 
+from logging import getLogger
 from secrets import token_urlsafe
 from time import time
 from uuid import uuid4
@@ -15,6 +16,7 @@ from .admin_oauth import AdminRoles
 from .staging import STAGING_WORKSPACE
 from .store import StoreError
 
+LOGGER = getLogger(__name__)
 INVITE_SECONDS = 48 * 60 * 60
 SIGN_IN_SECONDS = 15 * 60
 OWNER = "owner"
@@ -59,8 +61,10 @@ class PilotAccounts:
             """)
             # Password links and sessions from before unified sign-in stay dead.
             db.execute("DELETE FROM pilot_links WHERE purpose NOT IN ('invite', 'signin')")
-            if self.owner_email:
-                self._bind_owner(db)
+            if self.owner_email and not self._bind_owner(db):
+                # Keep serving everyone else; the address keeps its pilot account.
+                LOGGER.error("AGENTCOLLAB_OWNER_EMAIL belongs to a pilot account; the owner account is not bound")
+                self.owner_email = ""
 
     def _bind_owner(self, db):
         """Attach the configured owner email to the staging workspace.
@@ -72,9 +76,7 @@ class PilotAccounts:
         row = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
                          (self.owner_email,)).fetchone()
         if row is not None:
-            if row["workspace"] != STAGING_WORKSPACE:
-                raise ValueError("The owner email already belongs to a pilot account.")
-            return
+            return row["workspace"] == STAGING_WORKSPACE
         previous = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?",
                               (STAGING_WORKSPACE,)).fetchone()
         if previous is not None:
@@ -86,6 +88,7 @@ class PilotAccounts:
             db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
                        (self.owner_email, STAGING_WORKSPACE, NO_PASSWORD))
         db.execute("DELETE FROM pilot_links WHERE email = ?", (self.owner_email,))
+        return True
 
     def account_state(self, email):
         """'account', 'invited' or None for an address typed on the sign-in page."""
