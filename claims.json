@@ -30,7 +30,7 @@
       "batch": "issue-28-pilot-rate-limits",
       "mode": "manual",
       "branch": "codex/railway-visitor-limits",
-      "pr": null,
+      "pr": 32,
       "expires_at": null
     },
     "30": {
