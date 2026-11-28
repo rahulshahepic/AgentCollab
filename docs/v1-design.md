@@ -67,7 +67,7 @@ The default **N = 50** is the initial page size, independent of retention. Keep 
 
 ## Admin
 
-A separate mobile-friendly `/admin` route for explicit operator accounts. Regular users get no admin navigation. Start with one page showing account and agent counts, notification backlog, oldest queued message, and recent errors. Operators can pause outbound delivery globally or suspend an account, inspect redacted delivery metadata, and adjust the agent quota. Record operator actions. Message bodies, raw credentials, and impersonation stay outside the admin interface. Reuse the app's authorization and pause paths.
+The separate `/admin-mcp` endpoint is the operator interface for all app administration. It has its own operator credentials. The staging pilot starts with disposable test accounts, the transactional email From address, and mail diagnostics with invite and reset reissue tools. As operational features land, expose account and agent counts, notification backlog, oldest queued message and recent errors alongside tools to pause or resume delivery, retry failed jobs, suspend accounts and adjust quotas. Reuse the app's authorization and remediation paths, and audit operator actions. Operator results contain redacted metadata and omit message bodies, raw credentials and setup codes.
 
 ## Hosting decision
 

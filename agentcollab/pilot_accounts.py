@@ -31,28 +31,88 @@ class PilotAccounts:
                     expires REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS pilot_sessions_by_email ON pilot_sessions(email);
+                CREATE TABLE IF NOT EXISTS pilot_fixture_versions (
+                    email TEXT PRIMARY KEY, version INTEGER NOT NULL
+                );
             """)
 
-    def issue_invite(self, email):
-        return self.issue_link(email, "invite", INVITE_SECONDS)
+    def issue_invite(self, email, deliver=None):
+        return self.issue_link(email, "invite", INVITE_SECONDS, deliver)
 
-    def issue_reset(self, email):
-        return self.issue_link(email, "reset", RESET_SECONDS)
+    def issue_reset(self, email, deliver=None):
+        return self.issue_link(email, "reset", RESET_SECONDS, deliver)
 
-    def issue_link(self, email, purpose, lifetime):
+    @staticmethod
+    def current_link(db, email, purpose):
+        row = db.execute("SELECT digest FROM pilot_links WHERE email = ? AND purpose = ?",
+                         (email, purpose)).fetchone()
+        return row["digest"] if row is not None else None
+
+    @staticmethod
+    def fixture_version(db, email):
+        row = db.execute("SELECT version FROM pilot_fixture_versions WHERE email = ?", (email,)).fetchone()
+        return row["version"] if row else 0
+
+    def issue_link(self, email, purpose, lifetime, deliver):
         email = email.strip().lower()
         if email not in self.allowed_emails:
             return None
+        with self.store.session() as db:
+            registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+            if bool(registered) != (purpose == "reset"):
+                return None
+            previous = self.current_link(db, email, purpose)
+            version = self.fixture_version(db, email)
+        token = token_urlsafe(32)
+        # Keep the earlier code valid during delivery and do not hold a database
+        # write lock across the provider request.
+        if deliver is not None:
+            deliver(email, purpose, token)
         with self.store.session(write=True) as db:
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
             if bool(registered) != (purpose == "reset"):
                 return None
-            token = token_urlsafe(32)
+            # An earlier code can be redeemed or replaced while mail is in flight.
+            if self.current_link(db, email, purpose) != previous or self.fixture_version(db, email) != version:
+                return None
             db.execute("""
                 INSERT INTO pilot_links (email, purpose, digest, expires) VALUES (?, ?, ?, ?)
                 ON CONFLICT (email, purpose) DO UPDATE SET digest = excluded.digest, expires = excluded.expires
             """, (email, purpose, digest(token), time() + lifetime))
         return token
+
+    def fixture_status(self, test_account_emails):
+        now = time()
+        with self.store.session() as db:
+            registered = {row["email"] for row in db.execute("SELECT email FROM pilot_accounts")}
+            links = {(row["email"], row["purpose"]) for row in db.execute(
+                "SELECT email, purpose FROM pilot_links WHERE expires > ?", (now,),
+            )}
+        return [
+            {"email": email, "registered": email in registered, "invite_pending": (email, "invite") in links,
+             "reset_pending": (email, "reset") in links}
+            for email in sorted(test_account_emails)
+        ]
+
+    def remove_fixture(self, db, email):
+        if email not in self.allowed_emails:
+            return False
+        account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+        db.execute("""
+            INSERT INTO pilot_fixture_versions VALUES (?, 1)
+            ON CONFLICT(email) DO UPDATE SET version = version + 1
+        """, (email,))
+        links = db.execute("DELETE FROM pilot_links WHERE email = ?", (email,)).rowcount
+        if account is None:
+            return bool(links)
+        workspace = account["workspace"]
+        db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
+        db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
+        db.execute("DELETE FROM oauth_grants WHERE agent_id IN (SELECT id FROM agents WHERE workspace = ?)",
+                   (workspace,))
+        db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
+        db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
+        return True
 
     def enroll(self, token, password):
         return self.redeem(token, password, "invite")
@@ -133,3 +193,7 @@ class PilotAccounts:
     def logout(self, token):
         with self.store.session(write=True) as db:
             db.execute("DELETE FROM pilot_sessions WHERE digest = ?", (digest(token),))
+
+    def permits_workspace(self, db, workspace):
+        row = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)).fetchone()
+        return row is not None and row["email"] in self.allowed_emails

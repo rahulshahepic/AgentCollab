@@ -1,8 +1,9 @@
 """Web interface and MCP transport for local preview and private staging."""
 
 from asyncio import TaskGroup
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from html import escape
+from logging import getLogger
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode
@@ -26,9 +27,12 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, return_path
+from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
+from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .events import InboxEvents
 from .oauth import SCOPE, StagingOAuth, redirect_provider
+from .pilot_accounts import PilotAccounts
+from .pilot_mail import MailUnavailable, ResendPilotMail
 from .rate_limits import (
     ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL, INBOX_REQUESTS_PER_AGENT,
     INBOX_REQUESTS_TOTAL, RequestLimits,
@@ -38,6 +42,7 @@ from .store import AGENT_PROVIDERS, Store, StoreError
 
 
 LOCAL_WORKSPACE = "local-preview"
+LOGGER = getLogger(__name__)
 
 
 class WorkspaceTokens(TokenVerifier):
@@ -162,9 +167,11 @@ def page(section, body, *, status=200, extra_headers=None):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False):
+def activity_page(store, workspace, *, can_sign_out=False, can_invite=False):
     transactions = store.activity(workspace)
     sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
+    if can_invite:
+        sign_out = '<p><a href="/pilot/invitations">Invite a pilot tester</a></p>' + sign_out
     if not transactions:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
                     '<a class="button" href="/agents#name">Add an agent</a></div>' + sign_out)
@@ -199,9 +206,9 @@ def agents_page(store, workspace, *, error=None, events=None):
         if agent["oauth_linked"]:
             label = "Linked with OAuth"
         elif agent["manual_credential"]:
-            label = "Credential issued" if workspace == STAGING_WORKSPACE else "Linked locally"
+            label = "Credential issued" if workspace != LOCAL_WORKSPACE else "Linked locally"
         token_form = ""
-        if workspace == STAGING_WORKSPACE:
+        if workspace != LOCAL_WORKSPACE:
             token_form = f'''<form method="post" action="/agents/{agent_id}/credential">
 <button type="submit" class="secondary">{"Rotate credential" if agent["manual_credential"] else "Issue credential"}</button>
 </form>'''
@@ -242,13 +249,23 @@ async def form_fields(request, *, limit=1024):
 
 
 def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | None = None):
-    workspace = STAGING_WORKSPACE if staging else LOCAL_WORKSPACE
+    default_workspace = STAGING_WORKSPACE if staging else LOCAL_WORKSPACE
+
+    def workspace(request):
+        return getattr(request.state, "workspace", default_workspace)
+
     store = Store(database)
     limits = RequestLimits(store) if staging else None
     accounts = None
     if staging and (staging.local_accounts or staging.owner_setup_code):
         accounts = OwnerAccounts(store, staging.owner_setup_code, staging.owner_setup_expires)
-    oauth = StagingOAuth(store, f"{staging.origin}/mcp") if staging else None
+    pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
+    mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
+                           staging.origin) if pilot else None
+    operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
+    admin_server = create_admin_mcp(staging, operations) if operations and staging.admin_token_hash else None
+    admin_app = admin_server.streamable_http_app() if admin_server else None
+    oauth = StagingOAuth(store, f"{staging.origin}/mcp", pilot=pilot) if staging else None
     events = (
         InboxEvents(store, oauth, staging.event_key, discovery_only=staging.event_discovery_only)
         if staging and (staging.event_key or staging.event_discovery_only) else None
@@ -262,7 +279,11 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     @asynccontextmanager
     async def lifespan(app):
-        async with server.session_manager.run(), TaskGroup() as tasks:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(server.session_manager.run())
+            if admin_server:
+                await stack.enter_async_context(admin_server.session_manager.run())
+            tasks = await stack.enter_async_context(TaskGroup())
             worker = tasks.create_task(events.run()) if events and not events.discovery_only else None
             try:
                 yield
@@ -271,24 +292,26 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                     worker.cancel()
 
     def activity(request: Request):
-        return activity_page(store, workspace, can_sign_out=accounts is not None)
+        current = workspace(request)
+        return activity_page(store, current, can_sign_out=accounts is not None,
+                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE)
 
     async def agents(request: Request):
         if request.method == "GET":
-            return await run_in_threadpool(agents_page, store, workspace, events=events)
+            return await run_in_threadpool(agents_page, store, workspace(request), events=events)
         form = await browser_fields(request)
-        return await change(store.add_agent, form.get("name", [""])[0], form.get("provider", [""])[0])
+        return await change(request, store.add_agent, form.get("name", [""])[0], form.get("provider", [""])[0])
 
     async def retry_delivery(request: Request):
         form = await browser_fields(request)
-        return await change(events.retry, form.get("subscription", [""])[0], form.get("message", [""])[0])
+        return await change(request, events.retry, form.get("subscription", [""])[0], form.get("message", [""])[0])
 
     async def rename(request: Request):
-        return await change(store.rename, request.path_params['agent_id'], await browser_form(request))
+        return await change(request, store.rename, request.path_params['agent_id'], await browser_form(request))
 
     async def disconnect(request: Request):
         await browser_form(request)
-        return await change(store.disconnect, request.path_params['agent_id'])
+        return await change(request, store.disconnect, request.path_params['agent_id'])
 
     async def browser_fields(request):
         origin = staging.origin if staging else f"http://{request.headers.get('host')}"
@@ -302,9 +325,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     async def credential(request: Request):
         await browser_form(request)
         try:
-            token = await run_in_threadpool(store.issue_token_for_agent, workspace, request.path_params["agent_id"])
+            token = await run_in_threadpool(store.issue_token_for_agent, workspace(request), request.path_params["agent_id"])
         except StoreError as exc:
-            return await run_in_threadpool(agents_page, store, workspace, error=str(exc), events=events)
+            return await run_in_threadpool(agents_page, store, workspace(request), error=str(exc), events=events)
         headers = {"Cache-Control": "no-store"}
         if request.headers.get("accept") == "application/json":
             return JSONResponse({"token": token}, headers=headers)
@@ -348,6 +371,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         code = '<label for="code">One-time setup code</label><input id="code" name="code" maxlength="43" required>' if setup else ""
         password_hint = ' minlength="12" aria-describedby="password-hint"' if setup else ""
         hint = '<p id="password-hint">Use at least 12 characters.</p>' if setup else ""
+        pilot_login = (f'<p><a href="/pilot/login?{escape(urlencode({"next": target}))}">Pilot sign-in</a></p>'
+                       if pilot else "")
         return page(heading, f"""
 {error}<form class="owner-login" method="post" action="{request.url.path}">
 <input type="hidden" name="next" value="{escape(target)}">
@@ -357,23 +382,96 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 <label for="password">Password</label>
 <input id="password" name="password" type="password" maxlength="128" autocomplete="{'new-password' if setup else 'current-password'}"{password_hint} required>
 {hint}<button type="submit">{heading}</button>
-</form>""", status=401 if error else 200)
+</form>{pilot_login}""", status=401 if error else 200)
+
+    async def pilot_page(request):
+        path = request.url.path
+        headings = {
+            "/pilot/invitations": "Invite a pilot tester",
+            "/pilot/invite": "Accept your invitation",
+            "/pilot/reset/request": "Request a password reset",
+            "/pilot/reset": "Reset your password",
+            "/pilot/login": "Pilot sign-in",
+        }
+        heading = headings[path]
+        sends = path in {"/pilot/invitations", "/pilot/reset/request"}
+        login = path == "/pilot/login"
+        target = return_path(request.query_params.get("next", "/"))
+        error = ""
+        if request.method == "POST":
+            if request.headers.get("origin") != staging.origin:
+                raise HTTPException(403)
+            peer = staging.browser_peer(request)
+            retry = await run_in_threadpool(limits.consume, path, peer, ACCOUNT_REQUESTS_PER_PEER,
+                                            ACCOUNT_REQUESTS_TOTAL)
+            if retry:
+                return page("Try again soon", "<p>Too many requests. Please try again shortly.</p>",
+                            status=429, extra_headers={"Retry-After": str(retry)})
+            fields = await form_fields(request, limit=8192)
+            email = fields.get("email", [""])[0].strip().lower()
+            password = fields.get("password", [""])[0]
+            target = return_path(fields.get("next", ["/"])[0])
+            if sends:
+                invite = path == "/pilot/invitations"
+                if invite and workspace(request) != STAGING_WORKSPACE:
+                    raise HTTPException(403)
+                if email in pilot.allowed_emails and not await run_in_threadpool(
+                    limits.consume, path + "/email", digest(email), 1, 6,
+                ):
+                    issue = pilot.issue_invite if invite else pilot.issue_reset
+                    try:
+                        await run_in_threadpool(issue, email, operations.deliver)
+                    except MailUnavailable:
+                        LOGGER.warning("Pilot account email delivery failed")
+                        if invite:
+                            return page(heading, "<p>Email delivery is unavailable. Try again in a minute.</p>",
+                                        status=503)
+                return page(heading, "<p>If the address is eligible, an email will arrive shortly.</p>")
+            if login:
+                token = await run_in_threadpool(pilot.authenticate, email, password)
+                if token:
+                    response = RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
+                    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
+                                        httponly=True, samesite="lax")
+                    return response
+            else:
+                redeem = pilot.enroll if path == "/pilot/invite" else pilot.reset
+                if await run_in_threadpool(redeem, fields.get("code", [""])[0].strip(), password):
+                    return RedirectResponse("/pilot/login", status_code=303, headers={"Cache-Control": "no-store"})
+            error = '<p class="error" role="alert">Check the details and try again.</p>'
+        if sends or login:
+            identity = ('<label for="email">Email</label><input id="email" type="email" name="email" '
+                        'maxlength="254" autocomplete="username" required>')
+        else:
+            identity = ('<label for="code">Code from your email</label><input id="code" name="code" '
+                        'maxlength="43" autocomplete="off" autocapitalize="none" required>')
+        secret = ""
+        if not sends:
+            mode = "current-password" if login else "new-password"
+            secret = (f'<label for="password">Password</label><input id="password" name="password" '
+                      f'type="password" maxlength="128" autocomplete="{mode}" required>')
+        recover = '<p><a href="/pilot/reset/request">Forgot your password?</a></p>' if login else ""
+        return page(heading, f'{error}<form class="owner-login" method="post" action="{path}">'
+                    f'<input type="hidden" name="next" value="{escape(target)}">{identity}{secret}'
+                    f'<button type="submit">{heading}</button></form>{recover}', status=400 if error else 200)
 
     async def account_logout(request: Request):
         if request.headers.get("origin") != staging.origin:
             raise HTTPException(403)
-        await run_in_threadpool(accounts.logout, request.cookies.get(SESSION_COOKIE, ""))
-        response = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+        active_accounts = pilot if workspace(request) != STAGING_WORKSPACE else accounts
+        await run_in_threadpool(active_accounts.logout, request.cookies.get(SESSION_COOKIE, ""))
+        response = RedirectResponse("/login" if active_accounts is accounts else "/pilot/login",
+                                    status_code=303, headers={"Cache-Control": "no-store"})
         response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="lax")
         return response
 
-    async def render_consent(handle, *, error=None, name=""):
+    async def render_consent(request, handle, *, error=None, name=""):
         pending = await run_in_threadpool(oauth.pending, handle) if len(handle) == 43 else None
         provider = redirect_provider(str(pending.params.redirect_uri)) if pending else None
         if provider is None:
             return page("Connect an agent", "<p>This request has expired. Reconnect from your agent provider.</p>", status=400)
         label = AGENT_PROVIDERS[provider]
-        agents = await run_in_threadpool(oauth.compatible_agents, workspace, provider)
+        agents = await run_in_threadpool(oauth.compatible_agents, workspace(request), provider)
         options = "".join(
             f'<option value="{agent["id"]}">{escape(agent["name"])}</option>'
             for agent in agents
@@ -404,7 +502,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     async def oauth_consent(request: Request):
         if request.method == "GET":
-            return await render_consent(request.query_params.get("request", ""))
+            return await render_consent(request, request.query_params.get("request", ""))
         if request.headers.get("origin") != staging.origin:
             raise HTTPException(403)
         form = await form_fields(request)
@@ -416,18 +514,19 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         try:
             destination = await run_in_threadpool(
                 oauth.consent, handle, form.get("agent", [""])[0], decision == "approve", name,
+                workspace=workspace(request),
             )
         except StoreError as exc:
-            return await render_consent(handle, error=str(exc), name=name)
+            return await render_consent(request, handle, error=str(exc), name=name)
         return RedirectResponse(destination, status_code=303, headers={
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         })
 
-    async def change(action, *arguments):
+    async def change(request, action, *arguments):
         try:
-            await run_in_threadpool(action, workspace, *arguments)
+            await run_in_threadpool(action, workspace(request), *arguments)
         except StoreError as exc:
-            return await run_in_threadpool(agents_page, store, workspace, error=str(exc), events=events)
+            return await run_in_threadpool(agents_page, store, workspace(request), error=str(exc), events=events)
         return RedirectResponse("/agents", status_code=303)
 
     def health(request: Request):
@@ -437,7 +536,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)]
     hosted_routes = []
     if staging:
-        middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts))
+        admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()
+        middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts,
+                                     pilot=pilot, admin_paths=admin_paths))
         hosted_routes.extend([
             Route("/agents/{agent_id}/credential", credential, methods=["POST"]),
             Route("/oauth/consent", oauth_consent, methods=["GET", "POST"]),
@@ -450,6 +551,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             Route("/setup", account_page, methods=["GET", "POST"]),
             Route("/logout", account_logout, methods=["POST"]),
         ])
+    if pilot:
+        pilot_paths = ["/pilot/invite", "/pilot/reset/request", "/pilot/reset", "/pilot/login"]
+        if not admin_server:
+            pilot_paths.append("/pilot/invitations")
+        hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in pilot_paths)
+    if admin_app:
+        hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(
         routes=[Route("/", activity), Route("/agents", agents, methods=["GET", "POST"]),
                 Route("/agents/{agent_id}/rename", rename, methods=["POST"]),

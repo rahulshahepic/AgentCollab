@@ -72,6 +72,31 @@ previous origin. Reauthorize and resubscribe each OAuth client after cutover.
 Enable Railway's **Wait for CI** setting on the staging source. Railway
 checks `/health` before routing traffic to the new deployment.
 
+Pilot account emails use the Resend HTTPS API. On the disposable staging
+fixture, set `AGENTCOLLAB_PILOT_EMAILS` to up to three comma-separated test
+addresses and store a Resend sending-only key for
+`notify.aigent-collab.com` in the sealed `AGENTCOLLAB_PILOT_RESEND_KEY`
+variable. Local accounts must be enabled. Testers sign in with an email and password and can
+request a reset. Email the one-time code separately from the page URL so
+opening a link does not consume or log the code. Keep this configuration
+unset on shared staging until fixture acceptance passes.
+
+For the disposable staging fixture, explicitly designate synthetic recipients
+in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
+allowlist. Provision a separate operator credential with
+`secrets.token_urlsafe(32)` and set its SHA-256 digest in
+`AGENTCOLLAB_ADMIN_TOKEN_SHA256`. Configure that token as a Bearer credential
+in a Streamable HTTP MCP client pointed at `<staging origin>/admin-mcp`.
+The normal messaging endpoint uses its existing credentials. With the admin
+MCP enabled, operators issue invites through `send_test_invite`; testers
+still redeem codes and sign in in the browser. Use `get_pilot_operations` for
+account state, current sender, recent mail outcomes and operator audit entries.
+`set_email_sender_address` persists a bare From address on the verified
+`notify.aigent-collab.com` domain in that environment's database.
+`send_test_password_reset` reissues a recovery email, and
+`remove_test_account` removes a disposable account and its workspace,
+including related sessions and agent credentials.
+
 Sign-in and setup each have their own request budget and service-wide ceiling.
 [Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
 with the visitor's IP. The app uses it for browser account limits only when
