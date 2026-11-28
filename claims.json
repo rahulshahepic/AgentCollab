@@ -38,7 +38,7 @@
       "batch": "issue-34-admin-mcp",
       "mode": "manual",
       "branch": "codex/agentcollab-admin-mcp",
-      "pr": null,
+      "pr": 35,
       "expires_at": null
     }
   }
