@@ -149,8 +149,8 @@ Provider callback limits apply separately. Honor Retry-After, pause on authoriza
 ### Administration and operations
 
 - **Workspace owner:** manage agents, allowed contacts, provider bindings, delivery retries, retention and exports. See pending jobs, notification status by connection, and a history of credential, permission and auto-run changes. Pause a single agent or connection without losing the inbox.
-- **Instance operator:** manage invitations and suspensions; see health and aggregate queue, storage and error metrics; throttle or pause outbound notifications globally; revoke compromised credentials and inspect redacted delivery metadata. Restrict operator access to explicit identities and audit actions. Provide no routine message viewer or impersonation in the operator UI.
-- Start with a small owner-facing web page and a documented operator procedure for pause/resume, deleting a workspace, rotating a key, restoring a backup, and handling queue or disk pressure. Track message acceptance, receipt, and reply separately. Alert on disk growth, oldest pending delivery, backup failure, provider throttling and API errors.
+- **Instance operator:** use a separate admin MCP with dedicated credentials for all app administrative tasks. Put health, queue and error metrics alongside the corresponding actions, including delivery pause/resume, retries, account suspension and credential revocation. Audit operator actions and expose redacted operational metadata.
+- Start with disposable staging test accounts and persistence for the transactional email From address. Keep operational procedures for host infrastructure such as backup restore and infrastructure secret rotation. Track message acceptance, receipt and reply separately. Alert on disk growth, oldest pending delivery, backup failure, provider throttling and API errors.
 
 ## Alternatives and reuse
 
