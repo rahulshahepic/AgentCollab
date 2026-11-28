@@ -186,13 +186,18 @@ def google_patches(test, fake):
     test.enterContext(patch.object(GoogleSignIn, "verify_id_token", fake.verify_id_token))
 
 
-def run_google_flow(test, client, fake, next_path="/agents"):
+def start_google_flow(test, client, fake, next_path="/agents"):
     start = client.get(f"/auth/google/login?next={next_path}")
     test.assertEqual(start.status_code, 303)
     test.assertTrue(start.headers["location"].startswith("https://accounts.google.com/"))
     query = parse_qs(urlsplit(start.headers["location"]).query)
     fake.nonce = query["nonce"][0]
-    return client.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
+    return query["state"][0]
+
+
+def run_google_flow(test, client, fake, next_path="/agents"):
+    state = start_google_flow(test, client, fake, next_path)
+    return client.get(f"/auth/google/callback?code=fake&state={state}")
 
 
 class GoogleWebTests(unittest.TestCase):
@@ -359,6 +364,83 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
                                   redirect_uri=f"{origin}/auth/google/callback")
             self.assertIsNone(google.lookup("google-subject-1"))
+
+    def test_in_flight_link_dies_with_the_account_it_started_from(self):
+        origin, app, database = build_app(self)
+        fake = FakeGoogle()
+        fake.overrides = {"sub": "google-subject-7"}
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            def post(client, path, **data):
+                return client.post(path, headers={"Origin": origin}, data=data)
+
+            self.assertEqual(post(owner, "/setup", username="owner",
+                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            member = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
+            _, _, invite = send.call_args.args
+            self.assertEqual(post(member, "/pilot/invite", code=invite,
+                                  password="member-password-12").status_code, 303)
+            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
+                                  password="member-password-12").status_code, 303)
+            # The member starts linking Google, then the account is
+            # removed and the address re-enrolled before the callback.
+            state = start_google_flow(self, member, fake, next_path="/")
+            store = Store(database)
+            pilot = PilotAccounts(store, EMAILS)
+            with store.session(write=True) as db:
+                self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
+            with patch("agentcollab.rate_limits.time", return_value=time() + 61):
+                self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
+            _, _, invite = send.call_args.args
+            self.assertEqual(post(member, "/pilot/invite", code=invite,
+                                  password="member-password-12").status_code, 303)
+            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
+                                  password="member-password-12").status_code, 303)
+            # Completing the in-flight link against the replacement
+            # account's session must fail and bind nothing.
+            callback = member.get(f"/auth/google/callback?code=fake&state={state}")
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
+                                  redirect_uri=f"{origin}/auth/google/callback")
+            self.assertIsNone(google.lookup("google-subject-7"))
+            # And the subject cannot sign into the replacement account
+            # from a signed-out browser.
+            stranger = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(stranger.close)
+            callback = run_google_flow(self, stranger, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+
+    def test_session_issuance_never_lands_on_a_replacement_workspace(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "app.sqlite3")
+        pilot = PilotAccounts(store, EMAILS)
+        token = pilot.enroll_google_atomic(EMAILS[0], lambda db, workspace: True)
+        self.assertIsNotNone(token)
+        original = pilot.workspace_for_email(EMAILS[0])
+        stop = threading.Event()
+        wrong = []
+
+        def hammer():
+            while not stop.is_set():
+                issued = pilot.session_for_workspace(original)
+                if issued and pilot.workspace(issued) not in (original, None):
+                    wrong.append(issued)
+
+        thread = threading.Thread(target=hammer)
+        thread.start()
+        try:
+            with store.session(write=True) as db:
+                self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
+            pilot.enroll_google_atomic(EMAILS[0], lambda db, workspace: True)
+        finally:
+            stop.set()
+            thread.join(timeout=30)
+        self.assertEqual(wrong, [])
+        self.assertIsNone(pilot.session_for_workspace(original))
 
     def test_concurrent_enrollment_binds_exactly_one_subject(self):
         directory = self.enterContext(TemporaryDirectory())

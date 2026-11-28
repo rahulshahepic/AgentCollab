@@ -48,7 +48,7 @@ class GoogleSignIn:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS google_login_states (
                     digest TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL,
-                    target TEXT NOT NULL, link_email TEXT NOT NULL DEFAULT '',
+                    target TEXT NOT NULL, link_workspace TEXT NOT NULL DEFAULT '',
                     bind_digest TEXT NOT NULL, expires REAL NOT NULL
                 )
             """)
@@ -73,8 +73,14 @@ class GoogleSignIn:
             flow.code_verifier = verifier
         return flow
 
-    def begin(self, target, *, link_email=""):
-        """Start a transaction; returns (authorization URL, binding token)."""
+    def begin(self, target, *, link_workspace=""):
+        """Start a transaction; returns (authorization URL, binding token).
+
+        link_workspace records the account that initiated a linking
+        flow, by stable workspace, so the callback can validate the
+        initiating session against that exact account even if the
+        account's email is reused by a replacement in the meantime.
+        """
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
@@ -83,7 +89,7 @@ class GoogleSignIn:
             db.execute("DELETE FROM google_login_states WHERE expires <= ?", (time(),))
             db.execute(
                 "INSERT INTO google_login_states VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (digest(state), nonce, verifier, target, link_email,
+                (digest(state), nonce, verifier, target, link_workspace,
                  digest(binding), time() + STATE_SECONDS),
             )
         url, _ = self._flow(verifier).authorization_url(
@@ -116,7 +122,7 @@ class GoogleSignIn:
             raise GoogleSignInError("Google sign-in failed") from exc
 
     def complete(self, state, code, binding):
-        """Finish a transaction; returns (claims, target, link_email).
+        """Finish a transaction; returns (claims, target, link_workspace).
 
         claims is {"subject": ..., "email": ...} with a verified email.
         """
@@ -126,7 +132,7 @@ class GoogleSignIn:
             raise GoogleSignInError("Google sign-in failed")
         with self.store.session(write=True) as db:
             row = db.execute(
-                "SELECT nonce, verifier, target, link_email, bind_digest, expires"
+                "SELECT nonce, verifier, target, link_workspace, bind_digest, expires"
                 " FROM google_login_states WHERE digest = ?",
                 (digest(state),),
             ).fetchone()
@@ -143,7 +149,7 @@ class GoogleSignIn:
         email = str(claims.get("email") or "").strip().lower()
         if not subject or not email or claims.get("email_verified") not in (True, "true"):
             raise GoogleSignInError("Google sign-in failed")
-        return {"subject": subject, "email": email}, row["target"], row["link_email"]
+        return {"subject": subject, "email": email}, row["target"], row["link_workspace"]
 
     def lookup(self, subject):
         """The workspace a Google subject is bound to, if any.
@@ -178,3 +184,11 @@ class GoogleSignIn:
     def unbind(self, subject):
         with self.store.session(write=True) as db:
             db.execute("DELETE FROM google_identities WHERE subject = ?", (subject,))
+
+    def unbind_if(self, subject, workspace):
+        """Drop a stale binding, but only the one that was checked."""
+        with self.store.session(write=True) as db:
+            db.execute(
+                "DELETE FROM google_identities WHERE subject = ? AND workspace = ?",
+                (subject, workspace),
+            )

@@ -503,7 +503,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if bound is not None:
             token = pilot.session_for_workspace(bound)
             if token is None:
-                google.unbind(claims["subject"])
+                google.unbind_if(claims["subject"], bound)
             return token
         email = claims["email"]
         if email not in pilot.allowed_emails:
@@ -513,23 +513,26 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace),
         )
 
-    def google_link(claims, link_email, session_token):
-        """Complete an explicit linking step for a signed-in account."""
-        current = pilot.session_email(session_token)
-        if current is None or current != link_email:
-            return False
-        workspace = pilot.workspace_for_email(link_email)
-        if workspace is None:
-            return False
-        return google.bind(claims["subject"], claims["email"], workspace)
+    def google_link(claims, link_workspace, session_token):
+        """Complete an explicit linking step for a signed-in account.
+
+        The pending transaction recorded the initiating account's
+        workspace; the callback re-validates the browser's pilot
+        session against that exact workspace in the same transaction
+        that writes the binding.
+        """
+        return pilot.link_google_atomic(
+            session_token, link_workspace,
+            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace),
+        )
 
     async def google_login(request: Request):
         target = return_path(request.query_params.get("next", "/"))
-        link_email = ""
+        link_workspace = ""
         if pilot is not None:
-            link_email = await run_in_threadpool(
-                pilot.session_email, request.cookies.get(SESSION_COOKIE, "")) or ""
-        url, binding = await run_in_threadpool(google.begin, target, link_email=link_email)
+            link_workspace = await run_in_threadpool(
+                pilot.workspace, request.cookies.get(SESSION_COOKIE, "")) or ""
+        url, binding = await run_in_threadpool(google.begin, target, link_workspace=link_workspace)
         response = RedirectResponse(url, status_code=303, headers={
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         })
@@ -551,13 +554,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             return failure
         binding = request.cookies.get(GOOGLE_BIND_COOKIE, "")
         try:
-            claims, target, link_email = await run_in_threadpool(
+            claims, target, link_workspace = await run_in_threadpool(
                 google.complete, state, code, binding)
         except GoogleSignInError:
             return failure
-        if link_email:
+        if link_workspace:
             linked = await run_in_threadpool(
-                google_link, claims, link_email, request.cookies.get(SESSION_COOKIE, ""))
+                google_link, claims, link_workspace, request.cookies.get(SESSION_COOKIE, ""))
             if not linked:
                 return failure
             response = RedirectResponse(return_path(target), status_code=303,

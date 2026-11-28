@@ -14,8 +14,8 @@ INVITE_SECONDS = 48 * 60 * 60
 RESET_SECONDS = 30 * 60
 
 
-class _EnrollmentAborted(Exception):
-    """Raised inside an enrollment transaction to roll it back."""
+class _Rollback(Exception):
+    """Raised inside a write transaction to roll it back."""
 
 
 class PilotAccounts:
@@ -217,17 +217,51 @@ class PilotAccounts:
         """New pilot session for the account that owns a workspace.
 
         Only for callers that established identity another way (a bound
-        Google subject). Returns None when the account is gone, so a
-        stale binding can never reach a different account.
+        Google subject). The workspace lookup and the session insert
+        happen in one write transaction, so an account removed and
+        replaced under the same email mid-flight can never receive the
+        session: the bound workspace either still owns the account in
+        this transaction or the call returns None.
         """
-        with self.store.session() as db:
+        with self.store.session(write=True) as db:
             row = db.execute(
                 "SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)
             ).fetchone()
-        if row is None or row["email"] not in self.allowed_emails:
-            return None
-        with self.store.session(write=True) as db:
+            if row is None or row["email"] not in self.allowed_emails:
+                return None
             return self._new_session(db, row["email"])
+
+    def link_google_atomic(self, session_token, workspace, bind):
+        """Link a Google identity to the account behind a live session.
+
+        bind(db, workspace) runs in the same write transaction that
+        re-validates the session: the session must still exist, be
+        unexpired, and belong to the account that owns the workspace
+        recorded when the linking flow started. A logout, reset or
+        account replacement between initiation and callback therefore
+        aborts the link instead of binding to whatever account the
+        email refers to by then.
+        """
+        if not TOKEN.fullmatch(session_token or ""):
+            return False
+        try:
+            with self.store.session(write=True) as db:
+                row = db.execute(
+                    "SELECT email FROM pilot_sessions WHERE digest = ? AND expires > ?",
+                    (digest(session_token), time()),
+                ).fetchone()
+                if row is None:
+                    return False
+                account = db.execute(
+                    "SELECT workspace FROM pilot_accounts WHERE email = ?", (row["email"],)
+                ).fetchone()
+                if account is None or account["workspace"] != workspace:
+                    return False
+                if not bind(db, workspace):
+                    raise _Rollback
+                return True
+        except _Rollback:
+            return False
 
     def enroll_google_atomic(self, email, bind):
         """First Google enrollment: account, binding and session atomically.
@@ -260,20 +294,10 @@ class PilotAccounts:
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
                            (email, workspace, password_hash))
                 if not bind(db, workspace):
-                    raise _EnrollmentAborted
+                    raise _Rollback
                 return self._new_session(db, email)
-        except _EnrollmentAborted:
+        except _Rollback:
             return None
-
-    def session_email(self, token):
-        if not TOKEN.fullmatch(token or ""):
-            return None
-        with self.store.session() as db:
-            row = db.execute(
-                "SELECT email FROM pilot_sessions WHERE digest = ? AND expires > ?",
-                (digest(token), time()),
-            ).fetchone()
-        return row["email"] if row and row["email"] in self.allowed_emails else None
 
     def workspace(self, token):
         if not TOKEN.fullmatch(token):
