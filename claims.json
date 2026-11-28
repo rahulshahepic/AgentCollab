@@ -32,14 +32,6 @@
       "branch": "codex/railway-visitor-limits",
       "pr": 32,
       "expires_at": null
-    },
-    "30": {
-      "owner": "pilot-resend-1795878049078",
-      "batch": "issue-30-pilot-accounts",
-      "mode": "manual",
-      "branch": "codex/pilot-resend-accounts",
-      "pr": 33,
-      "expires_at": null
     }
   }
 }
