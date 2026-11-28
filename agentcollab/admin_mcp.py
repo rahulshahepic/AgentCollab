@@ -40,11 +40,12 @@ class OperatorToken(TokenVerifier):
 
 
 class PilotOperations:
-    def __init__(self, pilot, mail, limits):
+    def __init__(self, pilot, mail, limits, test_account_emails):
         self.pilot = pilot
         self.mail = mail
         self.limits = limits
         self.store = pilot.store
+        self.test_account_emails = frozenset(test_account_emails) & pilot.allowed_emails
         with self.store.session() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS pilot_mail_settings (
@@ -114,7 +115,7 @@ class PilotOperations:
 
     def fixture_email(self, email, action):
         email = email.strip().lower()
-        if email not in self.pilot.allowed_emails:
+        if email not in self.test_account_emails:
             self.record(action, "outside_fixture_allowlist", "rejected")
             raise ToolError("This address is outside the staging test-account allowlist.")
         return email
@@ -148,7 +149,7 @@ class PilotOperations:
         return {"email": email, "removed": removed}
 
     def snapshot(self):
-        accounts = self.pilot.fixture_status()
+        accounts = self.pilot.fixture_status(self.test_account_emails)
         with self.store.session() as db:
             status = db.execute("""
                 SELECT email, purpose, status, updated FROM pilot_mail_status
@@ -158,7 +159,7 @@ class PilotOperations:
                 SELECT created, actor, action, target, outcome FROM pilot_admin_audit
                 WHERE created >= ? ORDER BY id DESC LIMIT 25
             """, (int(time()) - AUDIT_RETENTION,)).fetchall()
-        outcomes = [dict(row) for row in status if row["email"] in self.pilot.allowed_emails]
+        outcomes = [dict(row) for row in status if row["email"] in self.test_account_emails]
         return {
             "environment": "staging",
             "sender_address": self.sender_address(),
