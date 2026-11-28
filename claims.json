@@ -40,6 +40,14 @@
       "branch": "codex/agentcollab-admin-mcp",
       "pr": 35,
       "expires_at": null
+    },
+    "36": {
+      "owner": "codex-admin-oauth-36-1795890201939",
+      "batch": "issue-36-admin-oauth",
+      "mode": "manual",
+      "branch": "codex/admin-oauth-user-roles",
+      "pr": null,
+      "expires_at": null
     }
   }
 }
