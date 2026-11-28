@@ -57,12 +57,12 @@ class StagingConfig:
 
     @classmethod
     def from_environment(cls, env):
+        public_domain = env.get("RAILWAY_PUBLIC_DOMAIN", "")
         origin = env.get("AGENTCOLLAB_STAGING_ORIGIN")
         if origin is None:
-            domain = env.get("RAILWAY_PUBLIC_DOMAIN", "")
-            if not re.fullmatch(rf"{DNS_LABEL}\.up\.railway\.app", domain):
+            if not re.fullmatch(rf"{DNS_LABEL}\.up\.railway\.app", public_domain):
                 raise ValueError("A generated Railway HTTPS domain is required.")
-            origin = f"https://{domain}"
+            origin = f"https://{public_domain}"
         else:
             host = origin.removeprefix("https://")
             if (not origin.startswith("https://") or len(host) > 253
@@ -94,9 +94,14 @@ class StagingConfig:
                 Fernet(event_key)
             except (ValueError, Error) as exc:
                 raise ValueError("Configure a Fernet key for MCP Events signing secrets.") from exc
+        # The public HTTP edge overwrites X-Real-IP. A public TCP proxy bypasses
+        # that edge. Private staging peers are trusted under the deployment contract.
+        trust_railway_edge = bool(DNS_HOST.fullmatch(public_domain)) and not (
+            env.get("RAILWAY_TCP_PROXY_DOMAIN") or env.get("RAILWAY_TCP_PROXY_PORT")
+        )
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
-                   trust_railway_edge=True)
+                   trust_railway_edge=trust_railway_edge)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")

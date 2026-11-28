@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
@@ -81,6 +82,21 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(self.client.post("/agents", auth=self.owner, headers=self.form, data={"name": "Synthetic"},
                                           follow_redirects=False).status_code, 303)
         self.assertIn("Synthetic", self.client.get("/agents", auth=self.owner).text)
+
+    def test_browser_peer_uses_socket_when_public_http_edge_is_not_the_only_public_path(self):
+        visitor = "192.0.2.8"
+        peer = "192.0.2.9"
+        request = Request({
+            "type": "http", "headers": [(b"x-real-ip", visitor.encode())], "client": (peer, 12345),
+        })
+        self.assertEqual(self.config.browser_peer(request), visitor)
+        for changes in ({"RAILWAY_PUBLIC_DOMAIN": ""}, {"RAILWAY_TCP_PROXY_DOMAIN": "tcp.example"},
+                        {"RAILWAY_TCP_PROXY_PORT": "12345"}):
+            with self.subTest(changes=changes):
+                config = StagingConfig.from_environment(
+                    self.env | {"AGENTCOLLAB_STAGING_ORIGIN": self.config.origin} | changes
+                )
+                self.assertEqual(config.browser_peer(request), peer)
 
     def test_custom_origin_sets_oauth_and_request_boundaries(self):
         old_origin = self.config.origin

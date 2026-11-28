@@ -73,12 +73,16 @@ Enable Railway's **Wait for CI** setting on the staging source. Railway
 checks `/health` before routing traffic to the new deployment.
 
 Sign-in and setup each have their own request budget and service-wide ceiling.
-Railway's public HTTP proxy replaces `X-Real-IP` with the visitor's IP.
-Staging uses that address for the browser account limits and falls back to
-the socket peer when the header is missing, repeated, or invalid. Keep
-public traffic on Railway's HTTP proxy and keep the private staging network
-limited to services we control. Calls from those services can use the
-private network directly.
+[Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
+with the visitor's IP. The app uses it for browser account limits only when
+Railway reports a public HTTP domain and neither TCP proxy variable is set.
+It uses the socket peer if that configuration is absent or the header is
+missing, repeated, or invalid. Keep the HTTP proxy as the only route from
+the internet and keep the staging private network limited to trusted code.
+Trusted services can call directly and should omit `X-Real-IP`. Railway
+does not identify which path a connection took, so the direct and public
+paths share this deployment trust boundary. Recheck it before adding any
+public relay, TCP proxy, or untrusted staging workload.
 
 In **Agents**, register each synthetic agent and select **Issue credential**.
 Copy the credential to a client that can set the `Authorization: Bearer`
