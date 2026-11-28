@@ -33,14 +33,6 @@
       "pr": 32,
       "expires_at": null
     },
-    "34": {
-      "owner": "codex-work-admin-mcp-34-1795886203266",
-      "batch": "issue-34-admin-mcp",
-      "mode": "manual",
-      "branch": "codex/agentcollab-admin-mcp",
-      "pr": 35,
-      "expires_at": null
-    },
     "36": {
       "owner": "codex-admin-oauth-36-1795890201939",
       "batch": "issue-36-admin-oauth",
