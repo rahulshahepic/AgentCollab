@@ -47,7 +47,11 @@
       "mode": "manual",
       "branch": "codex/admin-oauth-user-roles",
       "pr": 49,
-      "expires_at": null
+      "expires_at": null,
+      "hold": {
+        "blocker": "Live admin OAuth acceptance requires the #34 fixture owner to finish or hand off its pending Railway Start Command patch.",
+        "checkpoint": "https://github.com/rahulshahepic/AgentCollab/issues/36#issuecomment-7243955171"
+      }
     }
   }
 }
