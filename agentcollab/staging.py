@@ -49,7 +49,7 @@ class StagingConfig:
     admin_oauth: bool = False
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
-    owner_email: str = ""
+    admin_email: str = ""
 
     @property
     def google_sign_in(self):
@@ -108,13 +108,13 @@ class StagingConfig:
         pilot_emails = tuple(dict.fromkeys(email.strip().lower() for email in
             env.get("AGENTCOLLAB_PILOT_EMAILS", "").split(",") if email.strip()))
         resend_api_key = env.get("AGENTCOLLAB_PILOT_RESEND_KEY", "")
-        owner_email = env.get("AGENTCOLLAB_OWNER_EMAIL", "").strip().lower()
-        pilot_emails = tuple(email for email in pilot_emails if email != owner_email)
+        admin_email = env.get("AGENTCOLLAB_ADMIN_EMAIL", "").strip().lower()
+        pilot_emails = tuple(email for email in pilot_emails if email != admin_email)
         if pilot_emails and (not local_accounts or not resend_api_key or len(pilot_emails) > 3
                              or any(not EMAIL.fullmatch(email) for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
-        if owner_email and (not local_accounts or not resend_api_key or not EMAIL.fullmatch(owner_email)):
-            raise ValueError("The owner email needs local accounts, a sending key, and a valid address.")
+        if admin_email and (not local_accounts or not resend_api_key or not EMAIL.fullmatch(admin_email)):
+            raise ValueError("The admin email needs local accounts, a sending key, and a valid address.")
         google_client_id = env.get("AGENTCOLLAB_GOOGLE_CLIENT_ID", "")
         google_client_secret = env.get("AGENTCOLLAB_GOOGLE_CLIENT_SECRET", "")
         if bool(google_client_id) != bool(google_client_secret):
@@ -143,7 +143,7 @@ class StagingConfig:
                    resend_api_key=resend_api_key, admin_token_hash=admin_token_hash,
                    test_account_emails=test_account_emails, admin_oauth=admin_oauth,
                    google_client_id=google_client_id, google_client_secret=google_client_secret,
-                   owner_email=owner_email)
+                   admin_email=admin_email)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
@@ -187,7 +187,6 @@ class StagingBoundary:
             if workspace:
                 request.state.workspace = workspace
                 request.state.principal = workspace
-                request.state.owner = workspace == STAGING_WORKSPACE
                 await self.app(scope, receive, send)
                 return
             if scope["method"] in {"GET", "HEAD"}:

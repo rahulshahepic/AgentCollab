@@ -30,7 +30,6 @@ class AdminRoles:
     def permits(self, db, principal):
         if not self.active(db, principal):
             return False
-        # The owner is an ordinary account row bound to the staging workspace.
         account = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (principal,)).fetchone()
         return bool(account and account["email"] in self.pilot_emails)
 

@@ -5,12 +5,12 @@ from unittest.mock import patch
 
 from agentcollab.staging import StagingConfig
 
-OWNER_EMAIL = "owner@example.test"
+ADMIN_EMAIL = "admin@example.test"
 
 
 def staging_config(origin, directory, **changes):
     """A staging config with local accounts, a synthetic owner and sending key."""
-    settings = {"local_accounts": True, "resend_api_key": "synthetic-key", "owner_email": OWNER_EMAIL}
+    settings = {"local_accounts": True, "resend_api_key": "synthetic-key", "admin_email": ADMIN_EMAIL}
     return StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", **(settings | changes))
 
 

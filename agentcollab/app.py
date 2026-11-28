@@ -49,7 +49,7 @@ LOGGER = getLogger(__name__)
 GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
 # Sign-in errors are shown by code so a link can never inject page text.
 SIGN_IN_ERRORS = {
-    "unknown_email": "No account uses that email address. Check the spelling, or ask the owner for an invitation.",
+    "unknown_email": "No account uses that email address. Check the spelling, or ask an admin for an invitation.",
     "invited": "That address has a pending invitation. Open the invitation email to finish setting up.",
     "google_not_allowed": "That Google account is not allowed here. Use the Google account for your invited email.",
     "google_not_linked": ("That Google account is not linked to your AgentCollab account yet. "
@@ -192,13 +192,13 @@ def page(section, body, *, status=200, extra_headers=None, script=""):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, can_invite=False, can_link_google=False):
+def activity_page(store, workspace, *, can_sign_out=False, is_admin=False, can_link_google=False):
     transactions = store.activity(workspace)
     sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
     if can_link_google:
         sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
-    if can_invite:
-        sign_out = '<p><a href="/pilot/invitations">Invite a pilot tester</a></p>' + sign_out
+    if is_admin:
+        sign_out = '<p><a href="/admin">Admin</a></p>' + sign_out
     if not transactions:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
                     '<a class="button" href="/agents#name">Add an agent</a></div>' + sign_out)
@@ -283,9 +283,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     store = Store(database)
     limits = RequestLimits(store) if staging else None
-    # One account model for everyone: the owner is the account bound to the
-    # staging workspace, pilots have their own workspaces.
-    pilot = (PilotAccounts(store, staging.pilot_emails, staging.owner_email)
+    # One account model for everyone; admin is a role on an account.
+    pilot = (PilotAccounts(store, staging.pilot_emails, staging.admin_email)
              if staging and staging.local_accounts else None)
     google = (GoogleSignIn(store, client_id=staging.google_client_id,
                            client_secret=staging.google_client_secret,
@@ -294,11 +293,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot and staging.resend_api_key else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if mail else None
+    roles = AdminRoles(store, pilot.allowed_emails) if pilot else None
     admin_oauth = None
     admin_auth_routes = []
     admin_auth_paths = ()
     if operations and staging.admin_oauth:
-        admin_oauth = AdminOAuth(store, f"{staging.origin}{ADMIN_PATH}", AdminRoles(store, pilot.allowed_emails))
+        admin_oauth = AdminOAuth(store, f"{staging.origin}{ADMIN_PATH}", roles)
         admin_auth_routes = create_auth_routes(
             admin_oauth, AnyHttpUrl(staging.origin + ISSUER_PATH),
             client_registration_options=ClientRegistrationOptions(
@@ -336,13 +336,14 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 if worker:
                     worker.cancel()
 
-    def is_owner(request):
-        return getattr(request.state, "owner", False)
+    async def is_admin(request):
+        principal = getattr(request.state, "principal", None)
+        return bool(principal and roles and await run_in_threadpool(roles.allows, principal))
 
-    def activity(request: Request):
-        return activity_page(store, workspace(request), can_sign_out=pilot is not None,
-                             can_invite=operations is not None and admin_server is None and is_owner(request),
-                             can_link_google=google is not None)
+    async def activity(request: Request):
+        admin = operations is not None and await is_admin(request)
+        return await run_in_threadpool(activity_page, store, workspace(request), can_sign_out=pilot is not None,
+                                       is_admin=admin, can_link_google=google is not None)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -488,35 +489,88 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     async def old_login(request: Request):
         return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
 
-    async def invitations(request: Request):
-        heading = "Invite a pilot tester"
-        if not is_owner(request):
-            return page("Owner access required", "<p>Only the owner account can invite pilot testers.</p>",
-                        status=403)
-        if request.method == "POST":
-            fields, refused = await account_post(request, "/pilot/invitations")
-            if refused:
-                return refused
-            email = fields.get("email", [""])[0].strip().lower()
-            if email in pilot.allowed_emails and not await run_in_threadpool(
-                limits.consume, "/pilot/invitations/email", digest(email), 1, 6,
-            ):
-                try:
-                    await run_in_threadpool(pilot.issue_invite, email, operations.deliver)
-                except MailUnavailable:
-                    LOGGER.warning("Pilot invitation email delivery failed")
-                    return page(heading, "<p>Email delivery is unavailable. Try again in a minute.</p>", status=503)
-            return page(heading, "<p>If the address is eligible, an email will arrive shortly.</p>")
-        return page(heading, """<form class="sign-in" method="post" action="/pilot/invitations">
-<label for="email">Email</label><input id="email" type="email" name="email" maxlength="254" required>
-<button type="submit">Send invitation</button></form>""")
+    def admin_page(error="", notice=""):
+        snapshot = operations.snapshot()
+        banner = (f'<p class="error" role="alert">{escape(error)}</p>' if error else
+                  f'<p class="notice" role="status">{escape(notice)}</p>' if notice else "")
+        rows = []
+        for account in snapshot["accounts"]:
+            state = ("Account" if account["registered"] else
+                     "Invited" if account["invite_pending"] else "Not invited")
+            tags = " · ".join(filter(None, (state, "Admin" if account["admin"] else "",
+                                            "Test account" if account["test_account"] else "")))
+            rows.append(f'<li><strong>{escape(account["email"])}</strong> <span class="status">{tags}</span></li>')
+        test_options = "".join(f'<option value="{escape(account["email"])}">{escape(account["email"])}</option>'
+                               for account in snapshot["accounts"] if account["test_account"])
+        remove = f"""<section class="admin-box"><h2>Remove a test account</h2>
+<form method="post" action="/admin"><input type="hidden" name="action" value="remove">
+<label for="remove-email">Test account</label><select id="remove-email" name="email" required>
+<option value="">Choose an account</option>{test_options}</select>
+<button type="submit" class="secondary">Remove account and its data</button></form></section>""" if test_options else ""
+        actions = "".join(
+            f'<li>{escape(entry["action"].replace("_", " "))} · {escape(entry["target"])} · '
+            f'{escape(entry["outcome"].replace("_", " "))}</li>'
+            for entry in snapshot["recent_admin_actions"][:10])
+        return page("Admin", f"""{banner}
+<section class="admin-box"><h2>Invite or send a sign-in link</h2>
+<form method="post" action="/admin">
+<label for="mail-email">Email</label><input id="mail-email" type="email" name="email" maxlength="254" required>
+<button type="submit" name="action" value="invite">Send invitation</button>
+<button type="submit" name="action" value="signin" class="secondary">Send sign-in link</button></form></section>
+<section class="admin-box"><h2>Admin role</h2>
+<form method="post" action="/admin">
+<label for="role-email">Account email</label><input id="role-email" type="email" name="email" maxlength="254" required>
+<button type="submit" name="action" value="grant">Make admin</button>
+<button type="submit" name="action" value="revoke" class="secondary">Remove admin</button></form></section>
+{remove}
+<section class="admin-box"><h2>Email sender</h2>
+<form method="post" action="/admin"><input type="hidden" name="action" value="sender">
+<label for="sender">From address</label>
+<input id="sender" type="email" name="email" maxlength="254" value="{escape(snapshot["sender_address"])}" required>
+<button type="submit" class="secondary">Save sender</button></form></section>
+<section class="admin-box"><h2>Accounts</h2><ul class="plain">{"".join(rows)}</ul></section>
+<section class="admin-box"><h2>Recent admin actions</h2><ul class="plain">{actions or "<li>None yet</li>"}</ul></section>
+""", status=400 if error else 200)
+
+    async def admin(request: Request):
+        """The site's admin page: the same actions as the admin MCP."""
+        if not await is_admin(request):
+            return page("Admin access required", "<p>Your account does not have the admin role.</p>", status=403)
+        if request.method == "GET":
+            return await run_in_threadpool(admin_page)
+        if request.headers.get("origin") != staging.origin:
+            raise HTTPException(403)
+        fields = await form_fields(request)
+        action = fields.get("action", [""])[0]
+        email = fields.get("email", [""])[0].strip()
+        actor = request.state.principal
+        work = {
+            "invite": lambda: operations.send_code(email, "invite", actor),
+            "signin": lambda: operations.send_code(email, "signin", actor),
+            "grant": lambda: operations.set_admin_role(roles, email, True, actor),
+            "revoke": lambda: operations.set_admin_role(roles, email, False, actor),
+            "remove": lambda: operations.remove_account(email, actor),
+            "sender": lambda: operations.set_sender_address(email, actor),
+        }.get(action)
+        if work is None:
+            raise HTTPException(400)
+        try:
+            await run_in_threadpool(work)
+        except ToolError as exc:
+            return await run_in_threadpool(admin_page, str(exc))
+        if not await is_admin(request):
+            # The admin removed their own role.
+            return RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        notices = {"invite": "Invitation sent.", "signin": "Sign-in link sent.", "grant": "Admin role granted.",
+                   "revoke": "Admin role removed.", "remove": "Account removed.", "sender": "Sender saved."}
+        return await run_in_threadpool(admin_page, "", notices[action])
 
     def google_session(claims):
         """Session for a validated Google identity, or (None, error code).
 
         The subject is the account key, bound to one account's stable
         workspace. A bound subject signs straight into that account,
-        owner or pilot; if the account is gone the stale binding is
+        whatever its role; if the account is gone the stale binding is
         dropped. An unbound subject may enroll only with an active
         invitation for its verified email, and enrollment creates the
         account, the binding and the session in one transaction. An
@@ -739,8 +793,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             Route("/pilot/login", old_login, methods=["GET"]),
             Route("/logout", account_logout, methods=["POST"]),
         ])
-        if operations and not admin_server:
-            hosted_routes.append(Route("/pilot/invitations", invitations, methods=["GET", "POST"]))
+        if operations:
+            hosted_routes.append(Route("/admin", admin, methods=["GET", "POST"]))
     if google:
         hosted_routes.extend([
             Route("/auth/google/login", google_login, methods=["GET"]),

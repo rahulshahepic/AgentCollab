@@ -7,7 +7,7 @@ import httpx
 from agentcollab.accounts import SESSION_COOKIE
 from agentcollab.app import create_app
 from scripts.staging_smoke import FIXTURE_ORIGIN, SmokeFailure, run_smoke
-from tests.support import OWNER_EMAIL, emailed_code, staging_config
+from tests.support import ADMIN_EMAIL, emailed_code, staging_config
 
 
 class StagingSmokeTests(unittest.IsolatedAsyncioTestCase):
@@ -23,10 +23,10 @@ class StagingSmokeTests(unittest.IsolatedAsyncioTestCase):
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(base_url=FIXTURE_ORIGIN, transport=transport) as web:
                 with patch("agentcollab.pilot_mail.ResendPilotMail.send_link") as send:
-                    step = await web.post("/login", headers={"Origin": FIXTURE_ORIGIN}, data={"email": OWNER_EMAIL})
+                    step = await web.post("/login", headers={"Origin": FIXTURE_ORIGIN}, data={"email": ADMIN_EMAIL})
                     self.assertEqual(step.status_code, 200)
                 response = await web.post("/login/code", headers={"Origin": FIXTURE_ORIGIN}, data={
-                    "code": emailed_code(send, OWNER_EMAIL, "signin"),
+                    "code": emailed_code(send, ADMIN_EMAIL, "signin"),
                 })
                 self.assertEqual(response.status_code, 303)
                 session = response.cookies[SESSION_COOKIE]

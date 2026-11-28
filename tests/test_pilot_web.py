@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import create_app
 from agentcollab.pilot_mail import MailUnavailable, ResendPilotMail
-from tests.support import OWNER_EMAIL, emailed_code, sign_in, staging_config
+from tests.support import ADMIN_EMAIL, emailed_code, sign_in, staging_config
 
 
 class PilotBrowserTests(unittest.TestCase):
@@ -30,22 +30,26 @@ class PilotBrowserTests(unittest.TestCase):
             def post(client, path, **data):
                 return client.post(path, headers={"Origin": origin}, data=data)
 
-            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL, send=send).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL, send=send).status_code, 303)
             send.reset_mock()
-            self.assertEqual(post(owner, "/pilot/invitations", email="outside@example.test").status_code, 200)
+            outside = post(owner, "/admin", action="invite", email="outside@example.test")
+            self.assertEqual(outside.status_code, 400)
+            self.assertIn("not on the staging allowlist", outside.text)
             send.assert_not_called()
             clients = []
             for i, email in enumerate(emails):
                 client = TestClient(app, base_url=origin, follow_redirects=False)
                 self.addCleanup(client.close)
                 clients.append(client)
-                self.assertEqual(post(owner, "/pilot/invitations", email=email).status_code, 200)
+                self.assertEqual(post(owner, "/admin", action="invite", email=email).status_code, 200)
                 recipient, purpose, invite = send.call_args.args
                 self.assertEqual((recipient, purpose), (email, "invite"))
                 if i == 0:
                     with patch("agentcollab.rate_limits.time", return_value=time() + 60):
                         send.side_effect = MailUnavailable
-                        self.assertEqual(post(owner, "/pilot/invitations", email=email).status_code, 503)
+                        failed = post(owner, "/admin", action="invite", email=email)
+                        self.assertEqual(failed.status_code, 400)
+                        self.assertIn("Transactional email failed", failed.text)
                         send.side_effect = None
                 accepted = post(client, "/pilot/invite", code=invite)
                 self.assertEqual((accepted.status_code, accepted.headers["location"]), (303, "/"))
@@ -53,9 +57,9 @@ class PilotBrowserTests(unittest.TestCase):
                 self.assertEqual(client.post("/logout", headers={"Origin": origin}).status_code, 303)
                 self.assertEqual(sign_in(client, origin, email, send=send).status_code, 303)
                 self.assertEqual(post(client, "/agents", name=f"Pilot agent {i}").status_code, 303)
-                self.assertNotIn("Invite a pilot tester", client.get("/").text)
-                self.assertEqual(post(client, "/pilot/invitations", email=email).status_code, 403)
-                self.assertEqual(client.get("/pilot/invitations").status_code, 403)
+                self.assertNotIn('href="/admin"', client.get("/").text)
+                self.assertEqual(post(client, "/admin", email=email).status_code, 403)
+                self.assertEqual(client.get("/admin").status_code, 403)
             for i, client in enumerate(clients):
                 agents = client.get("/agents").text
                 self.assertIn(f"Pilot agent {i}", agents)

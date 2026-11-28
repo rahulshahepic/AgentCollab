@@ -52,7 +52,7 @@ Issue #4 hosts the existing SQLite prototype on a private Railway workspace
 for synthetic data, with separate owner and agent credentials. The pilot uses
 one replica and a persistent volume. It proves the hosted web and MCP
 endpoints. The staging OAuth flow uses the MCP SDK's authorization server and
-an owner consent screen for one named agent. The private staging pilot has one account model and one sign-in page for the owner and pilot testers: an emailed one-time link or Google OpenID Connect. The owner is the account bound to the staging workspace and carries the owner role (#53). Record each
+an owner consent screen for one named agent. The private staging pilot has users and admins. Every account is a user with its own workspace; admin is a role on an account, and admins can do every admin action from the site or the admin MCP. Everyone signs in on one page with an emailed one-time link or Google OpenID Connect (#53). Record each
 host's actual connection and messaging outcome separately.
 
 

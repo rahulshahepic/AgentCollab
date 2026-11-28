@@ -46,27 +46,33 @@ this slice.
 
 ## Private Railway staging
 
-Issue #4 uses an owner-only staging pilot with synthetic data. The service runs
+Issue #4 uses an invite-only staging pilot with synthetic data. The service runs
 `python -m agentcollab serve-staging` from the reviewed `staging` branch.
 Generate a Railway HTTPS domain and attach a small private volume at `/data`.
 Railway provides the domain, volume mount path, environment name, and listener
 port. Enable local staging accounts with
-`AGENTCOLLAB_LOCAL_ACCOUNTS=1`, set `AGENTCOLLAB_OWNER_EMAIL` to the owner's
-address and store the Resend key described below.
+`AGENTCOLLAB_LOCAL_ACCOUNTS=1`, set `AGENTCOLLAB_ADMIN_EMAIL` to the first
+admin's address and store the Resend key described below.
+
+There are two kinds of account: **users** and **admins**. Every account is a
+user with its own workspace (agents and messages). Admin is a role on an
+account. Admins can do every admin action from either the **Admin** page on
+the site (`/admin`) or the admin MCP: send invitations and sign-in links,
+grant or remove the admin role, remove designated test accounts, set the
+email sender, and see accounts, mail outcomes and recent admin actions. Both
+surfaces share the same rules and audit log. The `AGENTCOLLAB_ADMIN_EMAIL`
+account always has the admin role. When it is first created it takes over the
+`railway-staging` workspace from before accounts existed, keeping those agents
+and messages. Removing that admin's role means changing the variable.
 
 Everyone signs in on one page, `/login`: enter an email address to receive a
-one-time sign-in link, or choose **Sign in with Google**. There is no
-separate owner login and no password. Role comes from the account: the owner
-email is bound to the staging workspace and carries the owner role (inviting
-pilot testers, the owner's agents and messages), and every pilot account has
-its own workspace. An address with no account, a Google account that is not
+one-time sign-in link, or choose **Sign in with Google**. There are no
+passwords and no separate admin login. An address with no account, a Google account that is not
 allowed, and an expired or reused link each show a plain error on the page.
 Google signs into an existing account only after that account links it: sign
 in by email once, then choose **Link Google account** on Activity. A new pilot
-can also enroll with Google against an active invitation. Starting the owner
-with `AGENTCOLLAB_OWNER_EMAIL` keeps the workspace from the retired
-username/password login, and the old `AGENTCOLLAB_OWNER_SETUP_*` variables are
-ignored and can be deleted.
+can also enroll with Google against an active invitation. The old
+`AGENTCOLLAB_OWNER_SETUP_*` variables are ignored and can be deleted.
 
 To use a private pilot hostname, attach the domain to the Railway staging
 service, add the DNS records Railway supplies, and wait for HTTPS to verify.
@@ -93,26 +99,25 @@ pasted. Sign-in links expire after 15 minutes and invitations after 48 hours.
 
 For the disposable staging fixture, explicitly designate synthetic recipients
 in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
-allowlist. Set `AGENTCOLLAB_ADMIN_OAUTH=1` to enable named administrators.
-From the trusted staging runtime, bootstrap the first role for an enrolled
-account with `python -m agentcollab admin-role grant <email>`.
+allowlist, and only these accounts can be removed. Set `AGENTCOLLAB_ADMIN_OAUTH=1`
+to let admins connect the admin MCP. `python -m agentcollab admin-role grant <email>`
+remains for break-glass recovery from the trusted runtime.
 Connect the admin MCP at `<staging origin>/admin-mcp` using OAuth, sign in
 with that account, and authorize the connection. Use `set_admin_role` to grant
 or revoke other enrolled accounts. Revoking an admin role revokes that account's
-admin tokens and leaves its normal workspace access intact. The staging command
-is also available for break-glass role recovery.
+admin tokens and leaves its normal workspace access intact.
 
 OAuth mode ignores the legacy `AGENTCOLLAB_ADMIN_TOKEN_SHA256` setting.
 Fixtures still running the original Bearer mode can switch after bootstrapping
-a named administrator. The existing owner account needs an explicit role too.
+a named administrator.
 
 The normal messaging endpoint uses its existing credentials. With the admin
-MCP enabled, operators issue invites through `send_test_invite`; testers
-still redeem codes and sign in in the browser. Use `get_pilot_operations` for
+MCP enabled, admins can send invitations with `send_invite`; people still
+open the emailed link and sign in in the browser. Use `get_pilot_operations` for
 account state, current sender, recent mail outcomes and operator audit entries.
 `set_email_sender_address` persists a bare From address on the verified
 `notify.aigent-collab.com` domain in that environment's database.
-`send_test_sign_in_link` emails a test account a fresh sign-in link, and
+`send_sign_in_link` emails any account a fresh sign-in link, and
 `remove_test_account` removes a disposable account and its workspace,
 including related sessions and agent credentials.
 
@@ -178,7 +183,7 @@ Other providers continue to use the inbox tools when their host invokes them.
 
 Failed pushes retry with jittered exponential backoff, from 15 seconds up
 to an hour between attempts, for about four hours. When all twelve attempts
-fail, the owner of that workspace can review the recipient, message
+fail, the workspace's user can review the recipient, message
 time, and error category under **Failed push deliveries** on the Agents page.
 Retry requeues the same event ID. The log excludes message bodies and callback
 credentials.

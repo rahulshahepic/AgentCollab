@@ -69,22 +69,22 @@ class StagingTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 StagingConfig.from_environment(self.env | {key: invalid})
 
-    def test_owner_email_configuration(self):
+    def test_admin_email_configuration(self):
         accounts = self.env | {"AGENTCOLLAB_LOCAL_ACCOUNTS": "1", "AGENTCOLLAB_PILOT_RESEND_KEY": "synthetic-key",
-                               "AGENTCOLLAB_OWNER_EMAIL": " Owner@Example.test "}
+                               "AGENTCOLLAB_ADMIN_EMAIL": " Admin@Example.test "}
         config = StagingConfig.from_environment(accounts | {
             # Retired owner setup values left on a service are ignored.
             "AGENTCOLLAB_OWNER_SETUP_CODE": "not-a-code", "AGENTCOLLAB_OWNER_SETUP_EXPIRES_AT": "x",
-            "AGENTCOLLAB_PILOT_EMAILS": "owner@example.test,one@example.test",
+            "AGENTCOLLAB_PILOT_EMAILS": "admin@example.test,one@example.test",
         })
-        self.assertEqual(config.owner_email, "owner@example.test")
+        self.assertEqual(config.admin_email, "admin@example.test")
         self.assertEqual(config.pilot_emails, ("one@example.test",))
         for changes in (
             {"AGENTCOLLAB_LOCAL_ACCOUNTS": ""},
             {"AGENTCOLLAB_PILOT_RESEND_KEY": ""},
-            {"AGENTCOLLAB_OWNER_EMAIL": "not-an-address"},
-            # The owner can never be a removable test fixture.
-            {"AGENTCOLLAB_PILOT_EMAILS": "one@example.test", "AGENTCOLLAB_TEST_ACCOUNT_EMAILS": "owner@example.test",
+            {"AGENTCOLLAB_ADMIN_EMAIL": "not-an-address"},
+            # The configured admin can never be a removable test fixture.
+            {"AGENTCOLLAB_PILOT_EMAILS": "one@example.test", "AGENTCOLLAB_TEST_ACCOUNT_EMAILS": "admin@example.test",
              "AGENTCOLLAB_ADMIN_OAUTH": "1"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

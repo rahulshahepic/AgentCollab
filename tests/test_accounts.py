@@ -12,7 +12,7 @@ from agentcollab.accounts import SESSION_COOKIE, return_path
 from agentcollab.app import create_app
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
-from tests.support import OWNER_EMAIL, emailed_code, sign_in, staging_config
+from tests.support import ADMIN_EMAIL, emailed_code, sign_in, staging_config
 
 
 class SingleSignInTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class SingleSignInTests(unittest.TestCase):
     def app(self):
         return create_app(self.config.database, 3000, staging=self.config)
 
-    def test_owner_signs_in_by_email_link_and_survives_restart(self):
+    def test_admin_signs_in_by_email_link_and_survives_restart(self):
         self.assertEqual(self.client.get("/").headers["location"], "/login?next=%2F")
         page = self.client.get("/login")
         self.assertEqual(page.status_code, 200)
@@ -35,12 +35,12 @@ class SingleSignInTests(unittest.TestCase):
         self.assertIn('type="email"', page.text)
         self.assertNotIn("password", page.text.lower())
         self.assertNotIn("Sign in with Google", page.text)
-        self.assertEqual(self.client.post("/login", data={"email": OWNER_EMAIL}).status_code, 403)
-        step = self.client.post("/login", headers=self.headers, data={"email": " Owner@Example.test "})
+        self.assertEqual(self.client.post("/login", data={"email": ADMIN_EMAIL}).status_code, 403)
+        step = self.client.post("/login", headers=self.headers, data={"email": " Admin@Example.test "})
         self.assertEqual(step.status_code, 200)
         self.assertIn("We emailed a sign-in link", step.text)
         self.assertIn('src="/static/signin.js"', step.text)
-        code = emailed_code(self.send, OWNER_EMAIL, "signin")
+        code = emailed_code(self.send, ADMIN_EMAIL, "signin")
         wrong = self.client.post("/login/code", headers=self.headers, data={"code": "B" * 43})
         self.assertEqual(wrong.status_code, 400)
         self.assertIn("invalid or has expired", wrong.text)
@@ -54,7 +54,7 @@ class SingleSignInTests(unittest.TestCase):
         session = self.client.cookies.get(SESSION_COOKIE)
         activity = self.client.get("/")
         self.assertEqual(activity.status_code, 200)
-        self.assertIn("Invite a pilot tester", activity.text)
+        self.assertIn('<a href="/admin">Admin</a>', activity.text)
         with TestClient(self.app(), base_url=self.origin, cookies={SESSION_COOKIE: session}) as restarted:
             self.assertEqual(restarted.get("/").status_code, 200)
         self.assertEqual(self.client.post("/logout").status_code, 403)
@@ -69,8 +69,8 @@ class SingleSignInTests(unittest.TestCase):
         self.assertIn("No account uses that email address", unknown.text)
         self.assertIn('value="stranger@example.test"', unknown.text)
         self.send.assert_not_called()
-        self.assertEqual(sign_in(self.client, self.origin, OWNER_EMAIL, send=self.send).status_code, 303)
-        self.client.post("/pilot/invitations", headers=self.headers, data={"email": "pilot@example.test"})
+        self.assertEqual(sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send).status_code, 303)
+        self.client.post("/admin", headers=self.headers, data={"action": "invite", "email": "pilot@example.test"})
         guest = self.enterContext(TestClient(self.app(), base_url=self.origin, follow_redirects=False))
         invited = guest.post("/login", headers=self.headers, data={"email": "pilot@example.test"})
         self.assertEqual(invited.status_code, 400)
@@ -80,14 +80,14 @@ class SingleSignInTests(unittest.TestCase):
         self.assertEqual(forged.status_code, 200)
         self.assertNotIn("<script>", forged.text)
 
-    def test_retired_owner_password_door_is_gone(self):
+    def test_retired_password_login_is_gone(self):
         self.assertEqual(self.client.get("/setup").headers["location"], "/login?next=%2F")
         legacy = self.client.post("/login", headers=self.headers,
                                   data={"username": "pilot-owner", "password": "a-synthetic-test-password"})
         self.assertEqual(legacy.status_code, 400)
         self.assertNotIn(SESSION_COOKIE, legacy.headers.get("set-cookie", ""))
         self.assertEqual(self.client.get("/pilot/login").headers["location"], "/login")
-        self.assertEqual(sign_in(self.client, self.origin, OWNER_EMAIL, send=self.send).status_code, 303)
+        self.assertEqual(sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send).status_code, 303)
         for path in ("/setup", "/pilot/reset", "/pilot/reset/request"):
             self.assertEqual(self.client.get(path).status_code, 404)
 
@@ -111,9 +111,9 @@ class SingleSignInTests(unittest.TestCase):
 
     def test_sign_in_email_is_limited_per_address(self):
         with patch("agentcollab.rate_limits.time", return_value=121):
-            first = self.client.post("/login", headers=self.headers, data={"email": OWNER_EMAIL})
+            first = self.client.post("/login", headers=self.headers, data={"email": ADMIN_EMAIL})
             self.assertIn("We emailed", first.text)
-            again = self.client.post("/login", headers=self.headers, data={"email": OWNER_EMAIL})
+            again = self.client.post("/login", headers=self.headers, data={"email": ADMIN_EMAIL})
             self.assertEqual(again.status_code, 400)
             self.assertIn("moments ago", again.text)
         self.assertEqual(self.send.call_count, 1)
@@ -157,7 +157,7 @@ class SingleSignInTests(unittest.TestCase):
         target = parse_qs(urlsplit(auth.headers["location"]).query)["next"][0]
         self.assertEqual(urlsplit(target).path, "/authorize")
         self.assertIn("state=synthetic-state", target)
-        signed_in = sign_in(self.client, self.origin, OWNER_EMAIL, send=self.send, target=target)
+        signed_in = sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send, target=target)
         self.assertEqual(signed_in.headers["location"], target)
         consent_uri = self.client.get(target).headers["location"]
         self.assertTrue(consent_uri.startswith("/oauth/consent?"))
@@ -178,13 +178,13 @@ class SingleSignInTests(unittest.TestCase):
         self.assertEqual(return_path("///authorize"), "/")
         self.assertEqual(return_path("/\\unauthorized.example"), "/")
 
-    def test_owner_keeps_the_staging_workspace_and_sign_out(self):
+    def test_first_admin_keeps_the_staging_workspace_and_sign_out(self):
         store = Store(self.config.database)
         sender = store.add_agent(STAGING_WORKSPACE, "Synthetic sender")
         recipient = store.add_agent(STAGING_WORKSPACE, "Synthetic receiver")
         store.issue_token_for_agent(STAGING_WORKSPACE, recipient)
         store.send(STAGING_WORKSPACE, sender, recipient, "Synthetic message", "test-request")
-        self.assertEqual(sign_in(self.client, self.origin, OWNER_EMAIL, send=self.send).status_code, 303)
+        self.assertEqual(sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send).status_code, 303)
         activity = self.client.get("/")
         self.assertIn("Synthetic message", activity.text)
         self.assertIn('method="post" action="/logout"', activity.text)

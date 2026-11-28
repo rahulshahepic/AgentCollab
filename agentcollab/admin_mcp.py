@@ -1,4 +1,4 @@
-"""Operator-only MCP tools for the disposable staging pilot."""
+"""Admin operations for the staging pilot, shared by the admin MCP and the /admin page."""
 
 import re
 from secrets import compare_digest
@@ -68,14 +68,14 @@ class PilotOperations:
             row = db.execute("SELECT sender_address FROM pilot_mail_settings WHERE id = 1").fetchone()
         return row["sender_address"] if row else self.mail.sender_address
 
-    def set_sender_address(self, address):
+    def set_sender_address(self, address, actor=None):
         domain = self.mail.sender_address.split("@", 1)[1]
         address = address.strip()
         local, _, candidate_domain = address.partition("@")
         if (candidate_domain.lower() != domain
                 or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*", local)
                 or len(local) > 64):
-            self.record("set_sender_address", "transactional-mail", "invalid_address")
+            self.record("set_sender_address", "transactional-mail", "invalid_address", actor)
             raise ToolError(f"Enter a bare sender address on {domain}.")
         normalized = f"{local}@{domain}"
         with self.store.session(write=True) as db:
@@ -83,22 +83,26 @@ class PilotOperations:
                 INSERT INTO pilot_mail_settings VALUES (1, ?)
                 ON CONFLICT(id) DO UPDATE SET sender_address = excluded.sender_address
             """, (normalized,))
-            self.audit(db, "set_sender_address", normalized, "updated")
+            self.audit(db, "set_sender_address", normalized, "updated", actor)
         return normalized
 
     @staticmethod
-    def audit(db, action, target, outcome):
-        token = get_access_token()
-        if token is None or token.subject is None:
-            raise ToolError("An admin credential is required.")
+    def audit(db, action, target, outcome, actor=None):
+        """Record an admin action. The actor is the signed-in admin on the site,
+        or the MCP token's subject when called from a tool."""
+        if actor is None:
+            token = get_access_token()
+            if token is None or token.subject is None:
+                raise ToolError("An admin credential is required.")
+            actor = token.subject
         now = int(time())
         db.execute("DELETE FROM pilot_admin_audit WHERE created < ?", (now - AUDIT_RETENTION,))
         db.execute("INSERT INTO pilot_admin_audit (created, actor, action, target, outcome) VALUES (?, ?, ?, ?, ?)",
-                   (now, token.subject, action, target, outcome))
+                   (now, actor, action, target, outcome))
 
-    def record(self, action, target, outcome):
+    def record(self, action, target, outcome, actor=None):
         with self.store.session(write=True) as db:
-            self.audit(db, action, target, outcome)
+            self.audit(db, action, target, outcome, actor)
 
     def mail_status(self, email, purpose, status):
         with self.store.session(write=True) as db:
@@ -118,47 +122,64 @@ class PilotOperations:
             raise
         self.mail_status(email, purpose, "accepted_by_provider")
 
-    def fixture_email(self, email, action):
+    def fixture_email(self, email, action, actor=None):
         email = email.strip().lower()
         if email not in self.test_account_emails:
-            self.record(action, "outside_fixture_allowlist", "rejected")
-            raise ToolError("This address is outside the staging test-account allowlist.")
+            self.record(action, "outside_fixture_allowlist", "rejected", actor)
+            raise ToolError("Only designated test accounts can be removed.")
         return email
 
-    def send_code(self, email, purpose):
-        action = f"send_test_{purpose}"
-        email = self.fixture_email(email, action)
+    def send_code(self, email, purpose, actor=None):
+        """Email an invitation or a sign-in link to any allowlisted address."""
+        action = "send_invite" if purpose == "invite" else "send_sign_in_link"
+        email = email.strip().lower()
+        if email not in self.pilot.allowed_emails:
+            self.record(action, "outside_allowlist", "rejected", actor)
+            raise ToolError("This address is not on the staging allowlist.")
         path = "/pilot/invitations" if purpose == "invite" else "/login"
         retry = self.limits.consume(path + "/email", digest(email), 1, 6)
         if retry:
-            self.record(action, email, "rate_limited")
+            self.record(action, email, "rate_limited", actor)
             raise ToolError(f"Try again in {retry} seconds.")
         issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_sign_in
         try:
             token = issue(email, self.deliver)
         except MailUnavailable as exc:
-            self.record(action, email, exc.category)
-            raise ToolError("Transactional email failed. Check get_pilot_operations for details.") from None
+            self.record(action, email, exc.category, actor)
+            raise ToolError("Transactional email failed. Check the recent mail outcomes for details.") from None
         if token is None:
-            self.record(action, email, "account_state_conflict")
-            raise ToolError("No active code was created. Check the account state and retry if eligible.")
-        self.record(action, email, "sent")
+            self.record(action, email, "account_state_conflict", actor)
+            raise ToolError("An invitation needs an address without an account; a sign-in link needs an account.")
+        self.record(action, email, "sent", actor)
         return {"email": email, "purpose": purpose, "status": "sent"}
 
-    def remove_account(self, email):
+    def remove_account(self, email, actor=None):
         action = "remove_test_account"
-        email = self.fixture_email(email, action)
+        email = self.fixture_email(email, action, actor)
         with self.store.session(write=True) as db:
             try:
                 removed = self.pilot.remove_fixture(db, email)
             except StoreError as exc:
                 raise ToolError(str(exc)) from exc
-            self.audit(db, action, email, "removed" if removed else "absent")
+            self.audit(db, action, email, "removed" if removed else "absent", actor)
         return {"email": email, "removed": removed}
 
+    def set_admin_role(self, roles, login, enabled, actor):
+        if not 3 <= len(login) <= 254:
+            raise ToolError("Choose an enrolled account.")
+        try:
+            target = roles.set_role(login, enabled, actor=actor,
+                                    audit=lambda db, *entry: self.audit(db, *entry, actor))
+        except StoreError as exc:
+            self.record("set_admin_role", "unavailable_principal", "rejected", actor)
+            raise ToolError(str(exc)) from exc
+        return {"principal": target, "admin": enabled}
+
     def snapshot(self):
-        accounts = self.pilot.fixture_status(self.test_account_emails)
+        accounts = self.pilot.fixture_status(self.pilot.allowed_emails)
         with self.store.session() as db:
+            admins = {row["email"] for row in db.execute(
+                "SELECT a.email FROM admin_roles r JOIN pilot_accounts a ON a.workspace = r.principal")}
             status = db.execute("""
                 SELECT email, purpose, status, updated FROM pilot_mail_status
                 WHERE updated >= ? ORDER BY updated DESC
@@ -167,14 +188,18 @@ class PilotOperations:
                 SELECT created, actor, action, target, outcome FROM pilot_admin_audit
                 WHERE created >= ? ORDER BY id DESC LIMIT 25
             """, (int(time()) - AUDIT_RETENTION,)).fetchall()
-        outcomes = [dict(row) for row in status if row["email"] in self.test_account_emails]
+        for row in accounts:
+            row["admin"] = row["email"] in admins
+            row["test_account"] = row["email"] in self.test_account_emails
+        outcomes = [dict(row) for row in status if row["email"] in self.pilot.allowed_emails]
         return {
             "environment": "staging",
             "sender_address": self.sender_address(),
-            "test_accounts": accounts,
+            "accounts": accounts,
             "metrics": {
-                "allowed_test_accounts": len(accounts),
-                "registered_test_accounts": sum(row["registered"] for row in accounts),
+                "allowed_accounts": len(accounts),
+                "registered_accounts": sum(row["registered"] for row in accounts),
+                "admins": sum(row["admin"] for row in accounts),
                 "failing_mail_flows": sum(row["status"] != "accepted_by_provider" for row in outcomes),
             },
             "latest_mail_outcomes": outcomes,
@@ -186,7 +211,7 @@ def create_admin_mcp(config, operations, oauth=None):
     resource = f"{config.origin}{ADMIN_PATH}"
     server = FastMCP(
         "AgentCollab Admin",
-        instructions="Operate disposable staging accounts and transactional mail settings.",
+        instructions="Administer staging accounts, invitations, admin roles and transactional mail. The /admin page offers the same actions.",
         streamable_http_path=ADMIN_PATH, stateless_http=True, json_response=True,
         max_request_body_size=16 * 1024,
         token_verifier=oauth or OperatorToken(config.admin_token_hash, resource),
@@ -200,7 +225,7 @@ def create_admin_mcp(config, operations, oauth=None):
 
     @server.tool(annotations=READ)
     def get_pilot_operations() -> dict[str, Any]:
-        """List test accounts, sender address, metrics, latest mail outcomes and recent admin actions."""
+        """List allowlisted accounts (admin and test-account flags), sender, metrics, mail outcomes and admin actions."""
         return operations.snapshot()
 
     @server.tool(annotations=WRITE)
@@ -209,13 +234,13 @@ def create_admin_mcp(config, operations, oauth=None):
         return {"sender_address": operations.set_sender_address(address)}
 
     @server.tool(annotations=SEND)
-    def send_test_invite(email: str) -> dict[str, str]:
-        """Send or replace an invite for an allowlisted staging test address that has not registered."""
+    def send_invite(email: str) -> dict[str, str]:
+        """Send or replace an invitation for an allowlisted address that has no account yet."""
         return operations.send_code(email, "invite")
 
     @server.tool(annotations=SEND)
-    def send_test_sign_in_link(email: str) -> dict[str, str]:
-        """Send or replace a one-time sign-in link for a registered staging test account."""
+    def send_sign_in_link(email: str) -> dict[str, str]:
+        """Send or replace a one-time sign-in link for an existing account."""
         return operations.send_code(email, "signin")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False))
@@ -227,14 +252,6 @@ def create_admin_mcp(config, operations, oauth=None):
         @server.tool(annotations=WRITE)
         def set_admin_role(login: str, enabled: bool) -> dict[str, Any]:
             """Grant or revoke admin access for an enrolled account by its current login."""
-            actor = get_access_token().subject
-            if not 3 <= len(login) <= 254:
-                raise ToolError("Choose an enrolled account.")
-            try:
-                target = oauth.roles.set_role(login, enabled, actor=actor, audit=operations.audit)
-            except StoreError as exc:
-                operations.record("set_admin_role", "unavailable_principal", "rejected")
-                raise ToolError(str(exc)) from exc
-            return {"principal": target, "admin": enabled}
+            return operations.set_admin_role(oauth.roles, login, enabled, get_access_token().subject)
 
     return server

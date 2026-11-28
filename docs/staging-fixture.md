@@ -4,8 +4,8 @@ Use this service for synthetic owner and agent tests. The shared staging service
 
 1. In the AgentCollab project, select the `staging` environment and create the `AgentCollab Fixture` service in that environment only. Use the reviewed `staging` branch as its source and verify the GitHub `test` job passed for the commit you deploy. Enable Wait for CI on the source before relying on future automatic deployments.
 2. Give the fixture a generated HTTPS domain and its own private SQLite volume mounted at `/data`. Keep one replica. The repository's `railway.toml` runs `python -m agentcollab serve-staging` and checks `/health`.
-3. On the fixture service only, set `AGENTCOLLAB_LOCAL_ACCOUNTS=1`, a synthetic `AGENTCOLLAB_OWNER_EMAIL` whose mail you can read, and the Resend key. Keep secrets out of commands that log arguments, GitHub, and fixtures.
-4. Verify the deployment's commit SHA and HTTPS `/health` response. In a fresh browser session, confirm that a protected browser route redirects to `/login` and that an anonymous MCP request cannot access the endpoint. Sign in with the owner email link, sign out, and sign back in.
+3. On the fixture service only, set `AGENTCOLLAB_LOCAL_ACCOUNTS=1`, a synthetic `AGENTCOLLAB_ADMIN_EMAIL` whose mail you can read, and the Resend key. Keep secrets out of commands that log arguments, GitHub, and fixtures.
+4. Verify the deployment's commit SHA and HTTPS `/health` response. In a fresh browser session, confirm that a protected browser route redirects to `/login` and that an anonymous MCP request cannot access the endpoint. Sign in with the admin email link, sign out, and sign back in.
 
 To rehearse persistence, restart the fixture deployment with its existing volume still mounted at `/data`. Confirm that HTTPS health returns, the synthetic owner can sign in again, and any fixture thread recorded before the restart is still visible. Record the deployed commit, Railway deployment, fixture URL, and sanitized results on issue #9. Keep credentials in the fixture's authorized secret storage.
 

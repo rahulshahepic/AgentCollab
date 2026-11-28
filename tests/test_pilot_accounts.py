@@ -3,7 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agentcollab.pilot_accounts import INVITE_SECONDS, OWNER, PILOT, SIGN_IN_SECONDS, PilotAccounts, role_for
+from agentcollab.admin_oauth import AdminRoles
+from agentcollab.pilot_accounts import INVITE_SECONDS, SIGN_IN_SECONDS, PilotAccounts
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
 
@@ -13,8 +14,9 @@ class PilotAccountTests(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         self.store = Store(Path(directory) / "pilot.sqlite3")
         self.addresses = ("one@example.test", "two@example.test", "three@example.test")
-        self.owner = "owner@example.test"
-        self.accounts = PilotAccounts(self.store, self.addresses, self.owner)
+        self.admin = "admin@example.test"
+        self.accounts = PilotAccounts(self.store, self.addresses, self.admin)
+        self.roles = AdminRoles(self.store, self.accounts.allowed_emails)
 
     def test_allowlist_one_time_links_and_workspace_isolation(self):
         self.assertIsNone(self.accounts.issue_invite("outsider@example.test"))
@@ -32,38 +34,34 @@ class PilotAccountTests(unittest.TestCase):
             workspaces.append(self.accounts.workspace(session))
         self.assertEqual(len(set(workspaces)), 3)
         self.assertTrue(all(workspace.startswith("pilot-") for workspace in workspaces))
-        self.assertTrue(all(role_for(workspace) == PILOT for workspace in workspaces))
+        self.assertFalse(any(self.roles.allows(workspace) for workspace in workspaces))
         for i, workspace in enumerate(workspaces):
             self.store.add_agent(workspace, f"Synthetic agent {i}")
         for i, workspace in enumerate(workspaces):
             self.assertEqual([agent["name"] for agent in self.store.list_agents(workspace)],
                              [f"Synthetic agent {i}"])
 
-    def test_owner_is_an_account_on_the_staging_workspace(self):
-        self.assertEqual(self.accounts.account_state(self.owner), "account")
-        self.assertEqual(self.accounts.workspace_for_email(self.owner), STAGING_WORKSPACE)
-        self.assertEqual(role_for(STAGING_WORKSPACE), OWNER)
-        self.assertIsNone(self.accounts.issue_invite(self.owner))
-        session = self.accounts.redeem(self.accounts.issue_sign_in(self.owner), "signin")
+    def test_configured_admin_is_a_user_with_the_admin_role(self):
+        self.assertEqual(self.accounts.account_state(self.admin), "account")
+        # The first admin inherits the workspace used before accounts existed.
+        self.assertEqual(self.accounts.workspace_for_email(self.admin), STAGING_WORKSPACE)
+        self.assertTrue(self.roles.allows(STAGING_WORKSPACE))
+        self.assertIsNone(self.accounts.issue_invite(self.admin))
+        session = self.accounts.redeem(self.accounts.issue_sign_in(self.admin), "signin")
         self.assertEqual(self.accounts.workspace(session), STAGING_WORKSPACE)
-        self.assertIsNone(self.accounts.account_state("stranger@example.test"))
         with self.store.session(write=True) as db:
-            self.assertFalse(self.accounts.remove_fixture(db, self.owner))
-        self.assertEqual(self.accounts.workspace(session), STAGING_WORKSPACE)
+            self.assertFalse(self.accounts.remove_fixture(db, self.admin))
 
-    def test_owner_email_change_moves_the_account_and_ends_its_sessions(self):
-        session = self.accounts.redeem(self.accounts.issue_sign_in(self.owner), "signin")
-        moved = PilotAccounts(self.store, self.addresses, "new-owner@example.test")
-        self.assertIsNone(moved.workspace(session))
-        self.assertEqual(moved.workspace_for_email("new-owner@example.test"), STAGING_WORKSPACE)
-        self.assertIsNone(moved.workspace_for_email(self.owner))
-
-    def test_owner_email_cannot_take_over_a_pilot_account(self):
-        self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
-        with self.assertLogs("agentcollab.pilot_accounts", "ERROR"):
-            clash = PilotAccounts(self.store, self.addresses, self.addresses[0])
-        self.assertEqual(clash.owner_email, "")
-        self.assertNotEqual(clash.workspace_for_email(self.addresses[0]), STAGING_WORKSPACE)
+    def test_configured_admin_can_be_an_existing_user(self):
+        session = self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
+        workspace = self.accounts.workspace(session)
+        self.assertFalse(self.roles.allows(workspace))
+        promoted = PilotAccounts(self.store, self.addresses, self.addresses[0])
+        self.assertEqual(promoted.workspace(session), workspace)
+        self.assertTrue(AdminRoles(self.store, promoted.allowed_emails).allows(workspace))
+        # A second configured admin does not take the earlier admin's workspace.
+        other = PilotAccounts(self.store, (), "new-admin@example.test")
+        self.assertTrue(other.workspace_for_email("new-admin@example.test").startswith("pilot-"))
 
     def test_sign_in_links_are_single_use_replaceable_and_expire(self):
         email = self.addresses[0]

@@ -1,9 +1,8 @@
-"""Accounts for the invite-only staging pilot, including the owner.
+"""Accounts for the invite-only staging pilot.
 
-One table backs every account. The owner is the account bound to the
-staging workspace and carries the owner role; every other account is a
-pilot account in its own workspace. Everyone signs in the same way: an
-emailed one-time sign-in link, or a bound Google identity.
+Every account is a user with its own workspace; admin is a role granted to
+an account (see AdminRoles). Everyone signs in the same way: an emailed
+one-time sign-in link, or a bound Google identity.
 """
 
 from logging import getLogger
@@ -14,13 +13,10 @@ from uuid import uuid4
 from .accounts import SESSION_SECONDS, TOKEN, digest
 from .admin_oauth import AdminRoles
 from .staging import STAGING_WORKSPACE
-from .store import StoreError
 
 LOGGER = getLogger(__name__)
 INVITE_SECONDS = 48 * 60 * 60
 SIGN_IN_SECONDS = 15 * 60
-OWNER = "owner"
-PILOT = "pilot"
 # Accounts created without a password keep this marker; nothing verifies it.
 NO_PASSWORD = ""
 
@@ -29,16 +25,12 @@ class _Rollback(Exception):
     """Raised inside a write transaction to roll it back."""
 
 
-def role_for(workspace):
-    return OWNER if workspace == STAGING_WORKSPACE else PILOT
-
-
 class PilotAccounts:
-    def __init__(self, store, allowed_emails, owner_email=""):
+    def __init__(self, store, allowed_emails, admin_email=""):
         self.store = store
-        self.owner_email = owner_email.strip().lower()
+        self.admin_email = admin_email.strip().lower()
         self.allowed_emails = frozenset(
-            {email.strip().lower() for email in allowed_emails} | ({self.owner_email} - {""})
+            {email.strip().lower() for email in allowed_emails} | ({self.admin_email} - {""})
         )
         with store.session(write=True) as db:
             db.executescript("""
@@ -61,34 +53,27 @@ class PilotAccounts:
             """)
             # Password links and sessions from before unified sign-in stay dead.
             db.execute("DELETE FROM pilot_links WHERE purpose NOT IN ('invite', 'signin')")
-            if self.owner_email and not self._bind_owner(db):
-                # Keep serving everyone else; the address keeps its pilot account.
-                LOGGER.error("AGENTCOLLAB_OWNER_EMAIL belongs to a pilot account; the owner account is not bound")
-                self.owner_email = ""
+            if self.admin_email:
+                self._ensure_admin(db)
 
-    def _bind_owner(self, db):
-        """Attach the configured owner email to the staging workspace.
+    def _ensure_admin(self, db):
+        """Make sure the configured admin email has an account and the admin role.
 
-        The owner keeps the workspace (agents, messages, admin role) it
-        had under the retired username/password login. Changing the
-        configured address moves the account and ends its sessions.
+        A new account takes over the workspace used before accounts existed
+        (railway-staging) when no account holds it yet, so the agents and
+        messages created there stay with the person running staging.
         """
         row = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
-                         (self.owner_email,)).fetchone()
-        if row is not None:
-            return row["workspace"] == STAGING_WORKSPACE
-        previous = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?",
-                              (STAGING_WORKSPACE,)).fetchone()
-        if previous is not None:
-            db.execute("DELETE FROM pilot_sessions WHERE email = ?", (previous["email"],))
-            db.execute("DELETE FROM pilot_links WHERE email = ?", (previous["email"],))
-            db.execute("UPDATE pilot_accounts SET email = ? WHERE workspace = ?",
-                       (self.owner_email, STAGING_WORKSPACE))
+                         (self.admin_email,)).fetchone()
+        if row is None:
+            legacy_taken = db.execute("SELECT 1 FROM pilot_accounts WHERE workspace = ?",
+                                      (STAGING_WORKSPACE,)).fetchone()
+            workspace = f"pilot-{uuid4()}" if legacy_taken else STAGING_WORKSPACE
+            db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)", (self.admin_email, workspace, NO_PASSWORD))
+            db.execute("DELETE FROM pilot_links WHERE email = ?", (self.admin_email,))
         else:
-            db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
-                       (self.owner_email, STAGING_WORKSPACE, NO_PASSWORD))
-        db.execute("DELETE FROM pilot_links WHERE email = ?", (self.owner_email,))
-        return True
+            workspace = row["workspace"]
+        db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
 
     def account_state(self, email):
         """'account', 'invited' or None for an address typed on the sign-in page."""
@@ -164,11 +149,9 @@ class PilotAccounts:
         ]
 
     def remove_fixture(self, db, email):
-        if email not in self.allowed_emails or email == self.owner_email:
+        if email not in self.allowed_emails or email == self.admin_email:
             return False
         account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-        if account is not None and account["workspace"] == STAGING_WORKSPACE:
-            raise StoreError("The owner account cannot be removed.")
         db.execute("""
             INSERT INTO pilot_fixture_versions VALUES (?, 1)
             ON CONFLICT(email) DO UPDATE SET version = version + 1

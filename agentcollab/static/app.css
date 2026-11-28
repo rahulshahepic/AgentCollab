@@ -55,3 +55,12 @@ summary strong { overflow-wrap: anywhere; }
 .or { max-width: 28rem; text-align: center; color: var(--quiet); margin: 1rem 0; }
 .google { max-width: 28rem; width: 100%; justify-content: center; }
 .sign-out { margin-top: 1rem; }
+.notice { color: var(--green); font-weight: 650; }
+.admin-box { background: #fff; border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; margin-bottom: 1rem; }
+.admin-box h2 { margin: 0 0 .75rem; font-size: 1.05rem; }
+.admin-box input, .admin-box select { margin-bottom: .75rem; }
+.admin-box form { display: flex; flex-wrap: wrap; gap: .5rem; }
+.admin-box form > label, .admin-box form > input, .admin-box form > select { flex: 1 1 100%; margin-bottom: 0; }
+.plain { list-style: none; padding: 0; margin: 0; }
+.plain li { padding: .4rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.plain li:first-child { border-top: 0; }

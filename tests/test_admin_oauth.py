@@ -13,7 +13,7 @@ from agentcollab.app import create_app
 from agentcollab.pilot_accounts import PilotAccounts
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
-from tests.support import OWNER_EMAIL, sign_in, staging_config
+from tests.support import ADMIN_EMAIL, sign_in, staging_config
 
 
 class AdminOAuthTests(unittest.TestCase):
@@ -79,10 +79,10 @@ class AdminOAuthTests(unittest.TestCase):
                         refresh_token=token, resource=resource)
 
         with browser() as owner, browser() as pilot:
-            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL).status_code, 303)
             store = Store(config.database)
-            roles = AdminRoles(store, [email, OWNER_EMAIL])
-            self.assertEqual(roles.set_role(OWNER_EMAIL, True), STAGING_WORKSPACE)
+            roles = AdminRoles(store, [email, ADMIN_EMAIL])
+            self.assertEqual(roles.set_role(ADMIN_EMAIL, True), STAGING_WORKSPACE)
             test_pilot = PilotAccounts(store, [email])
             self.assertIsNotNone(test_pilot.redeem(test_pilot.issue_invite(email), "invite"))
             self.assertEqual(sign_in(pilot, origin, email).status_code, 303)
