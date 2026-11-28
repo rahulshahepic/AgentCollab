@@ -72,6 +72,16 @@ previous origin. Reauthorize and resubscribe each OAuth client after cutover.
 Enable Railway's **Wait for CI** setting on the staging source. Railway
 checks `/health` before routing traffic to the new deployment.
 
+Pilot account emails use the Resend HTTPS API. On the disposable staging
+fixture, set `AGENTCOLLAB_PILOT_EMAILS` to up to three comma-separated test
+addresses and store a Resend sending-only key for
+`notify.aigent-collab.com` in the sealed `AGENTCOLLAB_PILOT_RESEND_KEY`
+variable. Local accounts must be enabled. Only the enrolled staging owner
+can send invitations. Testers sign in with an email and password and can
+request a reset. Email the one-time code separately from the page URL so
+opening a link does not consume or log the code. Keep this configuration
+unset on shared staging until fixture acceptance passes.
+
 Sign-in and setup each have their own request budget and service-wide ceiling.
 By default the app ignores forwarded client addresses and meters the socket
 peer. Behind Railway this can give multiple visitors a shared allowance.

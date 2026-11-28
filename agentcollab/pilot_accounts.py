@@ -133,3 +133,7 @@ class PilotAccounts:
     def logout(self, token):
         with self.store.session(write=True) as db:
             db.execute("DELETE FROM pilot_sessions WHERE digest = ?", (digest(token),))
+
+    def permits_workspace(self, db, workspace):
+        row = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)).fetchone()
+        return row is not None and row["email"] in self.allowed_emails
