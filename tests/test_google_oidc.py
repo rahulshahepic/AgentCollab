@@ -107,7 +107,7 @@ class GoogleSignInTests(unittest.TestCase):
     def test_complete_returns_claims_target_and_no_link(self):
         state, binding, _ = self.begin()
         claims, target, link_email = self.google.complete(state, "fake-code", binding)
-        self.assertEqual(claims, {"subject": "google-subject-1", "email": EMAILS[0], "authoritative": False})
+        self.assertEqual(claims, {"subject": "google-subject-1", "email": EMAILS[0], "authority": ""})
         self.assertEqual(target, "/")
         self.assertEqual(link_email, "")
 
@@ -308,6 +308,17 @@ class GoogleWebTests(unittest.TestCase):
                         self.assertEqual(page.status_code, 200)
                     self.assertEqual(PilotAccounts(Store(database), (email,)).workspace(
                         guest.cookies.get(SESSION_COOKIE)), workspace)
+                    # A second Google identity with the same address: Gmail addresses are never
+                    # reassigned, so the email decides; a Workspace address stays with the
+                    # Google account that first signed in.
+                    fake.overrides = {"sub": f"other-{email}", "email": email, **extra}
+                    other = client()
+                    second = run_google_flow(self, other, fake)
+                    if extra:
+                        self.assertEqual(second.headers["location"], "/login?error=google_not_allowed")
+                        self.assertEqual(other.get("/agents").status_code, 303)
+                    else:
+                        self.assertEqual(second.headers["location"], "/agents")
 
     def test_existing_account_needs_explicit_linking(self):
         origin, app, _ = build_app(self)

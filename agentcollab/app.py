@@ -578,11 +578,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         whatever its role; if the account is gone the stale binding is
         dropped. An unbound subject may enroll only with an active
         invitation for its verified email, and enrollment creates the
-        account, the binding and the session in one transaction. An
-        existing account is signed into by its email when Google is
-        authoritative for the address (Gmail or Workspace): the email is
-        the identifier. Otherwise it must link Google explicitly while
-        signed in.
+        account, the binding and the session in one transaction.
+        For an existing account: a Gmail address signs in by email (Gmail
+        never reassigns addresses); a Workspace address binds its subject
+        on first sign-in and refuses a different subject afterwards, since
+        a domain can reassign an address; any other address must link
+        Google explicitly while signed in.
         """
         bound = google.lookup(claims["subject"])
         if bound is not None:
@@ -596,9 +597,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             return None, "google_not_allowed"
         bind = lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace)  # noqa: E731
         if pilot.account_exists(email):
-            if not claims["authoritative"]:
+            if claims["authority"] == "gmail":
+                token = pilot.session_for_email(email)
+            elif claims["authority"] == "workspace":
+                token = pilot.session_for_email(email, lambda db, workspace: google.bind_in(
+                    db, claims["subject"], email, workspace, exclusive=True))
+            else:
                 return None, "google_not_linked"
-            token = pilot.session_for_email(email)
             return (token, None) if token else (None, "google_not_allowed")
         token = pilot.enroll_google_atomic(email, bind)
         return (token, None) if token else (None, "google_not_allowed")

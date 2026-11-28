@@ -10,11 +10,12 @@ things the libraries do not:
   login route sets a short-lived binding cookie and only a digest of it
   is stored with the transaction, so a callback presented by a different
   browser cannot mint a session.
-- For an address Google is authoritative for (gmail.com or a Workspace
-  domain), the verified email is the account key: it signs into the
-  account with that address. For other addresses the validated issuer +
-  subject is the key, bound to one internal account by an invitation
-  enrollment or an explicit linking step while signed in.
+- Gmail addresses are never reassigned, so for them the verified email is
+  the account key. A Workspace address (hd claim) can be reassigned by its
+  domain, so its first Google sign-in binds the subject to the account and
+  a different subject presenting the address later is refused. For other
+  addresses Google's email claim does not prove the mailbox; the subject
+  is bound through an invitation or an explicit linking step.
 """
 
 from __future__ import annotations
@@ -153,9 +154,13 @@ class GoogleSignIn:
         # Google is authoritative for an address only on gmail.com or a Workspace
         # domain (hd claim); only then does the email prove control of the mailbox.
         domain = email.rpartition("@")[2]
-        authoritative = domain in ("gmail.com", "googlemail.com") or (
-            isinstance(claims.get("hd"), str) and claims["hd"].lower() == domain)
-        return ({"subject": subject, "email": email, "authoritative": authoritative},
+        if domain in ("gmail.com", "googlemail.com"):
+            authority = "gmail"
+        elif isinstance(claims.get("hd"), str) and claims["hd"].lower() == domain:
+            authority = "workspace"
+        else:
+            authority = ""
+        return ({"subject": subject, "email": email, "authority": authority},
                 row["target"], row["link_workspace"])
 
     def lookup(self, subject):
@@ -171,15 +176,19 @@ class GoogleSignIn:
             ).fetchone()
         return row["workspace"] if row else None
 
-    def bind_in(self, db, subject, email, workspace):
-        """Bind inside the caller's write transaction.
+    def bind_in(self, db, subject, email, workspace, *, exclusive=False):
+        """Bind inside the caller's write transaction. Never rebinds.
 
-        A subject never rebinds."""
+        exclusive refuses an account that already has a different subject.
+        """
         row = db.execute(
             "SELECT workspace FROM google_identities WHERE subject = ?", (subject,)
         ).fetchone()
         if row is not None:
             return row["workspace"] == workspace
+        if exclusive and db.execute("SELECT 1 FROM google_identities WHERE workspace = ?",
+                                    (workspace,)).fetchone():
+            return False
         db.execute(
             "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, workspace)
         )
