@@ -34,11 +34,11 @@
       "expires_at": null
     },
     "30": {
-      "owner": "pilot-accounts-1795857099652",
+      "owner": "pilot-resend-1795878049078",
       "batch": "issue-30-pilot-accounts",
       "mode": "manual",
-      "branch": "codex/pilot-accounts",
-      "pr": 31,
+      "branch": "codex/pilot-resend-accounts",
+      "pr": null,
       "expires_at": null
     }
   }
