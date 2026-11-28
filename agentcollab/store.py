@@ -109,6 +109,11 @@ class Store:
                 db.execute("ALTER TABLE agents ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
             if not any(row["name"] == "last_error" for row in db.execute("PRAGMA table_info(event_outbox)")):
                 db.execute("ALTER TABLE event_outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+            grant_columns = {row["name"] for row in db.execute("PRAGMA table_info(oauth_grants)")}
+            if "previous_refresh_digest" not in grant_columns:
+                # The refresh token replaced by the latest rotation stays usable briefly (#38).
+                db.execute("ALTER TABLE oauth_grants ADD COLUMN previous_refresh_digest TEXT")
+                db.execute("ALTER TABLE oauth_grants ADD COLUMN previous_refresh_expires INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def session(self, *, write=False):

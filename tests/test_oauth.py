@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,7 +15,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
 from agentcollab.events import EVENT, InboxEvents
-from agentcollab.oauth import StagingOAuth
+from agentcollab.oauth import REFRESH_GRACE_SECONDS, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
 
@@ -439,8 +440,21 @@ class StagingOAuthTests(unittest.TestCase):
         refreshed = self.refresh(client_id, tokens["refresh_token"])
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
         rotated = refreshed.json()
-        self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
         self.assertEqual(self.rpc(tokens["access_token"]).status_code, 401)
+        # A host that lost the refresh response retries with the spent token
+        # inside the grace window and stays connected (#38).
+        retried = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(retried.status_code, 200, retried.text)
+        rotated = retried.json()
+        self.assertEqual(self.result(self.rpc(rotated["access_token"]))["identity"]["id"], self.agent)
+        # The retry does not extend the window, and later reuse is refused.
+        with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
+            self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
+        newest = self.refresh(client_id, rotated["refresh_token"])
+        self.assertEqual(newest.status_code, 200, newest.text)
+        with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
+            self.assertEqual(self.refresh(client_id, rotated["refresh_token"]).status_code, 400)
+        rotated = newest.json()
         self.assertEqual(self.result(self.rpc(rotated["access_token"]))["identity"]["id"], self.agent)
         revoke = self.client.post("/revoke", data={
             "client_id": client_id, "client_secret": "", "token": rotated["refresh_token"],
