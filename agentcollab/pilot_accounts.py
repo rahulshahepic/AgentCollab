@@ -9,7 +9,6 @@ from argon2.exceptions import VerifyMismatchError
 from .accounts import PASSWORD_HASHER, PASSWORD_WORK, SESSION_SECONDS, TOKEN, digest
 
 from .admin_oauth import AdminRoles
-from .store import StoreError
 
 INVITE_SECONDS = 48 * 60 * 60
 RESET_SECONDS = 30 * 60
@@ -109,8 +108,7 @@ class PilotAccounts:
         if account is None:
             return bool(links)
         workspace = account["workspace"]
-        if AdminRoles.active(db, workspace) and db.execute("SELECT count(*) FROM admin_roles").fetchone()[0] == 1:
-            raise StoreError("Grant another admin role before removing the last administrator.")
+        AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
         AdminRoles.revoke(db, workspace, role=True)
         db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
         db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))

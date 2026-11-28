@@ -120,3 +120,31 @@ class AdminOAuthTests(unittest.TestCase):
             self.assertEqual(rpc(pilot, rotated["access_token"]).status_code, 401)
             self.assertEqual(refresh(pilot, pilot_id, rotated["refresh_token"]).status_code, 400)
             self.assertEqual(pilot.get("/agents").status_code, 200)
+
+    def test_stale_role_does_not_count_as_a_replacement_admin(self):
+        from agentcollab.accounts import OwnerAccounts
+        from agentcollab.store import StoreError
+
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "roles.sqlite3")
+        OwnerAccounts(store, "", 0)
+        first = "first@example.test"
+        stale = "stale@example.test"
+        both = PilotAccounts(store, [first, stale])
+        roles = AdminRoles(store, both.allowed_emails)
+        for email in (first, stale):
+            self.assertTrue(both.enroll(both.issue_invite(email), "synthetic-password"))
+            roles.set_role(email, True)
+
+        restricted = PilotAccounts(store, [first])
+        current_roles = AdminRoles(store, restricted.allowed_emails)
+        with self.assertRaisesRegex(StoreError, "last administrator"):
+            current_roles.set_role(first, False)
+        with self.assertRaisesRegex(StoreError, "last administrator"), store.session(write=True) as db:
+            restricted.remove_fixture(db, first)
+
+        current_roles.set_role(stale, False)
+        principal = roles.set_role(stale, True)
+        self.assertTrue(roles.allows(principal))
+        with store.session(write=True) as db:
+            self.assertTrue(both.remove_fixture(db, first))

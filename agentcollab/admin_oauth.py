@@ -40,6 +40,13 @@ class AdminRoles:
         with self.store.session() as db:
             return self.permits(db, principal)
 
+    def require_replacement(self, db, principal):
+        if not self.permits(db, principal):
+            return
+        others = db.execute("SELECT principal FROM admin_roles WHERE principal != ?", (principal,))
+        if not any(self.permits(db, row["principal"]) for row in others):
+            raise StoreError("Grant another admin role before removing the last administrator.")
+
     def set_role(self, login, enabled, *, actor=None, audit=None):
         login = login.strip().lower()
         with self.store.session(write=True) as db:
@@ -56,8 +63,7 @@ class AdminRoles:
             if enabled:
                 db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (principal,))
             else:
-                if self.active(db, principal) and db.execute("SELECT count(*) FROM admin_roles").fetchone()[0] == 1:
-                    raise StoreError("Grant another admin role before removing the last administrator.")
+                self.require_replacement(db, principal)
                 self.revoke(db, principal, role=True)
             if audit:
                 audit(db, "set_admin_role", principal, "granted" if enabled else "revoked")
@@ -81,9 +87,10 @@ class AdminOAuth(StagingOAuth):
         super().__init__(store, resource)
 
     def retire_old_grants(self, db):
-        grants = db.execute("SELECT client_id FROM admin_oauth_grants").fetchall()
+        grants = db.execute("SELECT client_id, principal FROM admin_oauth_grants").fetchall()
         db.executemany("DELETE FROM admin_oauth_grants WHERE client_id = ?", (
-            (row["client_id"],) for row in grants if self.registered_client(row["client_id"]) is None
+            (row["client_id"],) for row in grants
+            if self.registered_client(row["client_id"]) is None or not self.roles.permits(db, row["principal"])
         ))
 
     def approve(self, handle, principal, approved):
