@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
-from agentcollab.events import EVENT, InboxEvents
+from agentcollab.events import EVENT, MAX_ATTEMPTS, InboxEvents, retry_delay
 from agentcollab.oauth import REFRESH_GRACE_SECONDS, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
@@ -243,10 +243,13 @@ class StagingOAuthTests(unittest.TestCase):
                 outage = True
                 failed = self.result(self.rpc(self.other_token, "send_message", to_agent_id=self.agent,
                                               text="never shown in the delivery log", request_id="outage-test"))
-                for _ in range(5):
+                for attempt in range(1, MAX_ATTEMPTS + 1):
                     with self.store.session(write=True) as db:
                         db.execute("UPDATE event_outbox SET next_attempt = unixepoch()")
                     self.assertTrue(dispatcher.dispatch_one())
+                    if attempt < MAX_ATTEMPTS:
+                        # Only exhausted jobs are listed as failed (#39).
+                        self.assertEqual(dispatcher.failures(STAGING_WORKSPACE), [])
                 restarted = Store(config.database)
                 dispatcher = InboxEvents(restarted, StagingOAuth(restarted, self.resource),
                                          key, transport=receive)
@@ -461,6 +464,16 @@ class StagingOAuthTests(unittest.TestCase):
         })
         self.assertEqual(revoke.status_code, 200, revoke.text)
         self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
+
+    def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
+        bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]
+        for attempt, base in enumerate(bases, start=1):
+            delays = {retry_delay(attempt) for _ in range(40)}
+            self.assertTrue(all(0.8 * base - 1 <= delay <= 1.2 * base + 1 for delay in delays), (attempt, delays))
+            self.assertGreater(len(delays), 1)
+        self.assertEqual(max(bases), 3600)
+        # Retries cover an outage of several hours before a manual retry is needed.
+        self.assertGreater(0.8 * sum(bases), 3 * 3600)
 
     def test_deny_and_agent_disconnect(self):
         client_id = self.register().json()["client_id"]

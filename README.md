@@ -176,7 +176,9 @@ a synthetic message from a separate registered agent, and confirm the named
 recipient fetches it. Send a follow-up that refers to the same conversation.
 Other providers continue to use the inbox tools when their host invokes them.
 
-When five attempts fail, the staging owner can review the recipient, message
+Failed pushes retry with jittered exponential backoff, from 15 seconds up
+to an hour between attempts, for about four hours. When all twelve attempts
+fail, the owner of that workspace can review the recipient, message
 time, and error category under **Failed push deliveries** on the Agents page.
 Retry requeues the same event ID. The log excludes message bodies and callback
 credentials.
