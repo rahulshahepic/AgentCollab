@@ -26,11 +26,11 @@
       "expires_at": null
     },
     "28": {
-      "owner": "pilot-rate-limits-1795855709533",
+      "owner": "pilot-railway-visitor-limits-1795873241902",
       "batch": "issue-28-pilot-rate-limits",
       "mode": "manual",
-      "branch": "codex/pilot-rate-limits",
-      "pr": 29,
+      "branch": "codex/railway-visitor-limits",
+      "pr": null,
       "expires_at": null
     },
     "30": {
