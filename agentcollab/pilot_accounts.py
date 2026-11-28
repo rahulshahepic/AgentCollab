@@ -8,6 +8,8 @@ from argon2.exceptions import VerifyMismatchError
 
 from .accounts import PASSWORD_HASHER, PASSWORD_WORK, SESSION_SECONDS, TOKEN, digest
 
+from .admin_oauth import AdminRoles
+
 INVITE_SECONDS = 48 * 60 * 60
 RESET_SECONDS = 30 * 60
 
@@ -106,6 +108,8 @@ class PilotAccounts:
         if account is None:
             return bool(links)
         workspace = account["workspace"]
+        AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
+        AdminRoles.revoke(db, workspace, role=True)
         db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
         db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
         db.execute("DELETE FROM oauth_grants WHERE agent_id IN (SELECT id FROM agents WHERE workspace = ?)",
@@ -141,6 +145,8 @@ class PilotAccounts:
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
                            (email, f"pilot-{uuid4()}", password_hash))
             else:
+                principal = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+                AdminRoles.revoke(db, principal["workspace"])
                 db.execute("UPDATE pilot_accounts SET password_hash = ? WHERE email = ?", (password_hash, email))
                 db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_links WHERE digest = ?", (token_digest,))

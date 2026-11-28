@@ -44,6 +44,7 @@ class StagingConfig:
     resend_api_key: str = field(default="", repr=False)
     admin_token_hash: str = field(default="", repr=False)
     test_account_emails: tuple[str, ...] = ()
+    admin_oauth: bool = False
 
     @property
     def host(self):
@@ -105,12 +106,15 @@ class StagingConfig:
                              or any(not re.fullmatch(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}", email)
                                     for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
-        admin_token_hash = env.get("AGENTCOLLAB_ADMIN_TOKEN_SHA256", "")
+        admin_oauth = env.get("AGENTCOLLAB_ADMIN_OAUTH") == "1"
+        admin_token_hash = "" if admin_oauth else env.get("AGENTCOLLAB_ADMIN_TOKEN_SHA256", "")
         test_account_emails = tuple(dict.fromkeys(email.strip().lower() for email in
             env.get("AGENTCOLLAB_TEST_ACCOUNT_EMAILS", "").split(",") if email.strip()))
         if not set(test_account_emails).issubset(pilot_emails):
             raise ValueError("Test account addresses must be explicitly listed in the staging pilot allowlist.")
-        if admin_token_hash and (not test_account_emails or not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash)):
+        if (admin_oauth or admin_token_hash) and not test_account_emails:
+            raise ValueError("Admin MCP requires explicitly designated test accounts.")
+        if admin_token_hash and not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash):
             raise ValueError("Admin MCP requires explicitly designated test accounts and a SHA-256 operator token digest.")
         # The public HTTP edge overwrites X-Real-IP. A public TCP proxy bypasses
         # that edge. Private staging peers are trusted under the deployment contract.
@@ -121,7 +125,7 @@ class StagingConfig:
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
                    trust_railway_edge=trust_railway_edge, pilot_emails=pilot_emails,
                    resend_api_key=resend_api_key, admin_token_hash=admin_token_hash,
-                   test_account_emails=test_account_emails)
+                   test_account_emails=test_account_emails, admin_oauth=admin_oauth)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
@@ -153,8 +157,9 @@ class StagingBoundary:
         headers = Headers(scope=scope)
         if headers.get("host", "").split(":")[0] == RAILWAY_HEALTH_HOST and path != "/health":
             response = PlainTextResponse("Not found", status_code=404)
-        elif path == "/token" and scope["method"] == "POST":
-            await self.exchange(scope, headers, receive, send)
+        elif (path == "/token" or (self.config.admin_oauth and path == "/admin-oauth/token")) and scope["method"] == "POST":
+            resource_path = "/mcp" if path == "/token" else "/admin-mcp"
+            await self.exchange(scope, headers, receive, send, resource_path)
             return
         elif (path in PUBLIC_PATHS or path in self.admin_paths
               or (self.accounts and path in {"/login", "/setup", "/static/app.css"})
@@ -166,12 +171,14 @@ class StagingBoundary:
             token = request.cookies.get(SESSION_COOKIE, "")
             if await run_in_threadpool(self.accounts.valid, token):
                 request.state.workspace = STAGING_WORKSPACE
+                request.state.principal = STAGING_WORKSPACE
                 await self.app(scope, receive, send)
                 return
             if self.pilot and path != "/pilot/invitations":
                 workspace = await run_in_threadpool(self.pilot.workspace, token)
                 if workspace:
                     request.state.workspace = workspace
+                    request.state.principal = workspace
                     await self.app(scope, receive, send)
                     return
             if scope["method"] in {"GET", "HEAD"}:
@@ -190,7 +197,7 @@ class StagingBoundary:
             })
         await response(scope, receive, send)
 
-    async def exchange(self, scope, headers, receive, send):
+    async def exchange(self, scope, headers, receive, send, resource_path):
         # The current MCP SDK does not validate RFC 8707's token-request resource.
         content = bytearray()
         while True:
@@ -210,7 +217,7 @@ class StagingBoundary:
             fields = {}
         content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
         if content_type != "application/x-www-form-urlencoded" or fields.get("resource") != [
-            f"{self.config.origin}/mcp"
+            f"{self.config.origin}{resource_path}"
         ]:
             response = JSONResponse({"error": "invalid_target"}, status_code=400, headers={"Cache-Control": "no-store"})
             await response(scope, receive, send)

@@ -83,10 +83,19 @@ unset on shared staging until fixture acceptance passes.
 
 For the disposable staging fixture, explicitly designate synthetic recipients
 in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
-allowlist. Provision a separate operator credential with
-`secrets.token_urlsafe(32)` and set its SHA-256 digest in
-`AGENTCOLLAB_ADMIN_TOKEN_SHA256`. Configure that token as a Bearer credential
-in a Streamable HTTP MCP client pointed at `<staging origin>/admin-mcp`.
+allowlist. Set `AGENTCOLLAB_ADMIN_OAUTH=1` to enable named administrators.
+From the trusted staging runtime, bootstrap the first role for an enrolled
+account with `python -m agentcollab admin-role grant <username-or-email>`.
+Connect the admin MCP at `<staging origin>/admin-mcp` using OAuth, sign in
+with that account, and authorize the connection. Use `set_admin_role` to grant
+or revoke other enrolled accounts. Revoking an admin role revokes that account's
+admin tokens and leaves its normal workspace access intact. The staging command
+is also available for break-glass role recovery.
+
+OAuth mode ignores the legacy `AGENTCOLLAB_ADMIN_TOKEN_SHA256` setting.
+Fixtures still running the original Bearer mode can switch after bootstrapping
+a named administrator. The existing owner account needs an explicit role too.
+
 The normal messaging endpoint uses its existing credentials. With the admin
 MCP enabled, operators issue invites through `send_test_invite`; testers
 still redeem codes and sign in in the browser. Use `get_pilot_operations` for
