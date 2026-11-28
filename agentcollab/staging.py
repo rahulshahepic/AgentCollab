@@ -42,6 +42,7 @@ class StagingConfig:
     account_proxy_token_hash: str = field(default="", repr=False)
     pilot_emails: tuple[str, ...] = ()
     resend_api_key: str = field(default="", repr=False)
+    admin_token_hash: str = field(default="", repr=False)
 
     @property
     def host(self):
@@ -110,9 +111,13 @@ class StagingConfig:
                              or any(not re.fullmatch(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}", email)
                                     for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
+        admin_token_hash = env.get("AGENTCOLLAB_ADMIN_TOKEN_SHA256", "")
+        if admin_token_hash and (not pilot_emails or not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash)):
+            raise ValueError("Admin MCP requires disposable pilot accounts and a SHA-256 operator token digest.")
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
-                   account_proxy_token_hash, pilot_emails=pilot_emails, resend_api_key=resend_api_key)
+                   account_proxy_token_hash, pilot_emails=pilot_emails, resend_api_key=resend_api_key,
+                   admin_token_hash=admin_token_hash)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
@@ -129,11 +134,12 @@ class StagingConfig:
 class StagingBoundary:
     """Require owner auth on web routes and leave MCP auth to the MCP SDK."""
 
-    def __init__(self, app, config, accounts, pilot=None):
+    def __init__(self, app, config, accounts, pilot=None, admin_paths=()):
         self.app = app
         self.config = config
         self.accounts = accounts
         self.pilot = pilot
+        self.admin_paths = admin_paths
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -146,7 +152,8 @@ class StagingBoundary:
         elif path == "/token" and scope["method"] == "POST":
             await self.exchange(scope, headers, receive, send)
             return
-        elif (path in PUBLIC_PATHS or (self.accounts and path in {"/login", "/setup", "/static/app.css"})
+        elif (path in PUBLIC_PATHS or path in self.admin_paths
+              or (self.accounts and path in {"/login", "/setup", "/static/app.css"})
               or (self.pilot and path in {"/pilot/invite", "/pilot/reset", "/pilot/reset/request", "/pilot/login"})):
             await self.app(scope, receive, send)
             return
