@@ -32,6 +32,14 @@
       "branch": "codex/railway-visitor-limits",
       "pr": 32,
       "expires_at": null
+    },
+    "34": {
+      "owner": "codex-work-admin-mcp-34-1795886203266",
+      "batch": "issue-34-admin-mcp",
+      "mode": "manual",
+      "branch": "codex/agentcollab-admin-mcp",
+      "pr": null,
+      "expires_at": null
     }
   }
 }
