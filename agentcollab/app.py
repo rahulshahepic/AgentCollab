@@ -262,7 +262,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
-    operations = PilotOperations(pilot, mail, limits) if pilot else None
+    operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
     admin_server = create_admin_mcp(staging, operations) if operations and staging.admin_token_hash else None
     admin_app = admin_server.streamable_http_app() if admin_server else None
     oauth = StagingOAuth(store, f"{staging.origin}/mcp", pilot=pilot) if staging else None
