@@ -57,13 +57,13 @@ class StagingTests(unittest.TestCase):
 
     def test_startup_requires_complete_staging_configuration(self):
         self.assertEqual(self.config.database, Path(self.env["RAILWAY_VOLUME_MOUNT_PATH"]) / "agentcollab-staging.sqlite3")
+        self.assertTrue(self.config.trust_railway_edge)
         for key, invalid in {
             "RAILWAY_PUBLIC_DOMAIN": "attacker.example/path",
             "RAILWAY_ENVIRONMENT_NAME": "production",
             "RAILWAY_VOLUME_MOUNT_PATH": "/",
             "PORT": "70000",
             "AGENTCOLLAB_OWNER_PASSWORD_SHA256": "password",
-            "AGENTCOLLAB_ACCOUNT_PROXY_TOKEN_SHA256": "not-a-digest",
         }.items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 StagingConfig.from_environment(self.env | {key: invalid})

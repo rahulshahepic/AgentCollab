@@ -324,8 +324,6 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             if request.headers.get("origin") != staging.origin:
                 raise HTTPException(403)
             peer = staging.browser_peer(request)
-            if peer is None:
-                raise HTTPException(403)
             flow = "setup" if setup else "login"
             retry = await run_in_threadpool(limits.consume, flow, peer, ACCOUNT_REQUESTS_PER_PEER,
                                             ACCOUNT_REQUESTS_TOTAL)
