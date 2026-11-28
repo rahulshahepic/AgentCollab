@@ -43,6 +43,7 @@ class StagingConfig:
     pilot_emails: tuple[str, ...] = ()
     resend_api_key: str = field(default="", repr=False)
     admin_token_hash: str = field(default="", repr=False)
+    test_account_emails: tuple[str, ...] = ()
 
     @property
     def host(self):
@@ -112,12 +113,16 @@ class StagingConfig:
                                     for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
         admin_token_hash = env.get("AGENTCOLLAB_ADMIN_TOKEN_SHA256", "")
-        if admin_token_hash and (not pilot_emails or not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash)):
-            raise ValueError("Admin MCP requires disposable pilot accounts and a SHA-256 operator token digest.")
+        test_account_emails = tuple(dict.fromkeys(email.strip().lower() for email in
+            env.get("AGENTCOLLAB_TEST_ACCOUNT_EMAILS", "").split(",") if email.strip()))
+        if not set(test_account_emails).issubset(pilot_emails):
+            raise ValueError("Test account addresses must be explicitly listed in the staging pilot allowlist.")
+        if admin_token_hash and (not test_account_emails or not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash)):
+            raise ValueError("Admin MCP requires explicitly designated test accounts and a SHA-256 operator token digest.")
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
                    account_proxy_token_hash, pilot_emails=pilot_emails, resend_api_key=resend_api_key,
-                   admin_token_hash=admin_token_hash)
+                   admin_token_hash=admin_token_hash, test_account_emails=test_account_emails)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
