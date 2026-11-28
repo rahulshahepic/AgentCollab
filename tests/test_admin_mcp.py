@@ -21,13 +21,15 @@ class AdminMCPTests(unittest.TestCase):
         self.operator = "O" * 43
         self.setup_code = "A" * 43
         self.email = "fixture@example.test"
+        self.regular_pilot = "regular-pilot@example.test"
         self.password = "synthetic-pilot-password"
         directory = self.enterContext(TemporaryDirectory())
         self.config = StagingConfig(
             self.origin, 3000, Path(directory) / "app.sqlite3", "",
             self.setup_code, int(time()) + 60, True,
-            pilot_emails=(self.email,), resend_api_key="synthetic-key",
+            pilot_emails=(self.email, self.regular_pilot), resend_api_key="synthetic-key",
             admin_token_hash=sha256(self.operator.encode()).hexdigest(),
+            test_account_emails=(self.email,),
         )
 
     def client(self):
@@ -125,3 +127,21 @@ class AdminMCPTests(unittest.TestCase):
 
         self.assertIsNone(pilot.issue_invite(self.email, remove_during_delivery))
         self.assertFalse(pilot.enroll(sent_codes[0], self.password))
+
+    def test_admin_cannot_manage_regular_pilot_account(self):
+        store = Store(self.config.database)
+        pilot = PilotAccounts(store, self.config.pilot_emails)
+        invite = pilot.issue_invite(self.regular_pilot)
+        self.assertTrue(pilot.enroll(invite, self.password))
+        session = pilot.authenticate(self.regular_pilot, self.password)
+        workspace = pilot.workspace(session)
+        agent = store.add_agent(workspace, "Regular pilot agent")
+        credential = store.issue_token_for_agent(workspace, agent)
+
+        with self.client() as client:
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            self.assertEqual([row["email"] for row in snapshot["test_accounts"]], [self.email])
+            for action in ("send_test_invite", "send_test_password_reset", "remove_test_account"):
+                self.assertTrue(self.tool(client, action, email=self.regular_pilot)["isError"])
+            self.assertEqual(pilot.workspace(session), workspace)
+            self.assertEqual(self.rpc(client, "tools/list", path="/mcp", token=credential).status_code, 200)
