@@ -10,12 +10,11 @@ things the libraries do not:
   login route sets a short-lived binding cookie and only a digest of it
   is stored with the transaction, so a callback presented by a different
   browser cannot mint a session.
-- The validated issuer + subject is the account key. A subject is bound
-  to exactly one internal account, and an account has at most one
-  subject. Verified email matches an invitation for a first enrollment,
-  or an existing account with that email when Google is authoritative
-  for the address (gmail.com or a Workspace domain). Otherwise an
-  existing account links Google explicitly while signed in.
+- For an address Google is authoritative for (gmail.com or a Workspace
+  domain), the verified email is the account key: it signs into the
+  account with that address. For other addresses the validated issuer +
+  subject is the key, bound to one internal account by an invitation
+  enrollment or an explicit linking step while signed in.
 """
 
 from __future__ import annotations
@@ -175,16 +174,12 @@ class GoogleSignIn:
     def bind_in(self, db, subject, email, workspace):
         """Bind inside the caller's write transaction.
 
-        A subject never rebinds, and an account keeps the one Google
-        identity it has: a different subject for the same account fails.
-        """
+        A subject never rebinds."""
         row = db.execute(
             "SELECT workspace FROM google_identities WHERE subject = ?", (subject,)
         ).fetchone()
         if row is not None:
             return row["workspace"] == workspace
-        if db.execute("SELECT 1 FROM google_identities WHERE workspace = ?", (workspace,)).fetchone():
-            return False
         db.execute(
             "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, workspace)
         )

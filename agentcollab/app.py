@@ -579,9 +579,10 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         dropped. An unbound subject may enroll only with an active
         invitation for its verified email, and enrollment creates the
         account, the binding and the session in one transaction. An
-        existing account with the same email is signed into directly when
-        Google is authoritative for the address (Gmail or Workspace);
-        otherwise it must link Google explicitly while signed in.
+        existing account is signed into by its email when Google is
+        authoritative for the address (Gmail or Workspace): the email is
+        the identifier. Otherwise it must link Google explicitly while
+        signed in.
         """
         bound = google.lookup(claims["subject"])
         if bound is not None:
@@ -597,7 +598,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if pilot.account_exists(email):
             if not claims["authoritative"]:
                 return None, "google_not_linked"
-            token = pilot.sign_in_google_atomic(email, bind)
+            token = pilot.session_for_email(email)
             return (token, None) if token else (None, "google_not_allowed")
         token = pilot.enroll_google_atomic(email, bind)
         return (token, None) if token else (None, "google_not_allowed")

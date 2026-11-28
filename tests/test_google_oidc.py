@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.hashes import SHA256
 from starlette.testclient import TestClient
 
+from agentcollab.accounts import SESSION_COOKIE
 from agentcollab.app import create_app
 from agentcollab.google_oidc import GoogleSignIn, GoogleSignInError
 from agentcollab.pilot_accounts import PilotAccounts
@@ -303,15 +304,10 @@ class GoogleWebTests(unittest.TestCase):
                     callback = run_google_flow(self, guest, fake)
                     self.assertEqual(callback.headers["location"], "/agents")
                     self.assertEqual(guest.get("/agents").status_code, 200)
-                    google = GoogleSignIn(Store(database), client_id=CLIENT_ID, client_secret="x",
-                                          redirect_uri=f"{origin}/auth/google/callback")
-                    self.assertEqual(google.lookup(f"google-{email}"), workspace)
-                    # A second Google identity claiming the same address is refused.
-                    fake.overrides = {"sub": f"other-{email}", "email": email, **extra}
-                    intruder = client()
-                    refused = run_google_flow(self, intruder, fake)
-                    self.assertEqual(refused.headers["location"], "/login?error=google_not_allowed")
-                    self.assertIsNone(google.lookup(f"other-{email}"))
+                    with guest.stream("GET", "/agents") as page:
+                        self.assertEqual(page.status_code, 200)
+                    self.assertEqual(PilotAccounts(Store(database), (email,)).workspace(
+                        guest.cookies.get(SESSION_COOKIE)), workspace)
 
     def test_existing_account_needs_explicit_linking(self):
         origin, app, _ = build_app(self)
