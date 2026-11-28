@@ -317,6 +317,13 @@ class GoogleWebTests(unittest.TestCase):
                     if extra:
                         self.assertEqual(second.headers["location"], "/login?error=google_not_allowed")
                         self.assertEqual(other.get("/agents").status_code, 303)
+                        # Signed in, the account cannot gain that second identity by linking either.
+                        linked = run_google_flow(self, guest, fake, next_path="/")
+                        self.assertEqual(linked.headers["location"], "/login?error=google_not_allowed")
+                        lookup = GoogleSignIn(Store(database), client_id=CLIENT_ID, client_secret="x",
+                                              redirect_uri=f"{origin}/auth/google/callback")
+                        self.assertEqual(lookup.lookup(f"google-{email}"), workspace)
+                        self.assertIsNone(lookup.lookup(f"other-{email}"))
                     else:
                         self.assertEqual(second.headers["location"], "/agents")
 

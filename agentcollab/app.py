@@ -614,11 +614,14 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         The pending transaction recorded the initiating account's
         workspace; the callback re-validates the browser's pilot
         session against that exact workspace in the same transaction
-        that writes the binding.
+        that writes the binding. Linking is exclusive: an account that
+        already has a Google identity never gains a second one this way,
+        matching the Workspace sign-in rule.
         """
         return pilot.link_google_atomic(
             session_token, link_workspace,
-            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace),
+            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace,
+                                                 exclusive=True),
         )
 
     async def google_login(request: Request):
