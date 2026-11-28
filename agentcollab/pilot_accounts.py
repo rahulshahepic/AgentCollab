@@ -81,7 +81,7 @@ class PilotAccounts:
             """, (email, purpose, digest(token), time() + lifetime))
         return token
 
-    def fixture_status(self):
+    def fixture_status(self, test_account_emails):
         now = time()
         with self.store.session() as db:
             registered = {row["email"] for row in db.execute("SELECT email FROM pilot_accounts")}
@@ -91,7 +91,7 @@ class PilotAccounts:
         return [
             {"email": email, "registered": email in registered, "invite_pending": (email, "invite") in links,
              "reset_pending": (email, "reset") in links}
-            for email in sorted(self.allowed_emails)
+            for email in sorted(test_account_emails)
         ]
 
     def remove_fixture(self, db, email):
