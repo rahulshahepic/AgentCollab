@@ -38,7 +38,7 @@
       "batch": "issue-30-pilot-accounts",
       "mode": "manual",
       "branch": "codex/pilot-resend-accounts",
-      "pr": null,
+      "pr": 33,
       "expires_at": null
     }
   }
