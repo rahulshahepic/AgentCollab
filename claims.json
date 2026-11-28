@@ -51,7 +51,7 @@
       "mode": "automated",
       "branch": "claude/sharp-ritchie-xs7spd",
       "pr": 54,
-      "expires_at": "2026-11-28T23:25:36.000Z"
+      "expires_at": "2026-11-28T23:26:45.000Z"
     },
     "39": {
       "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
@@ -59,7 +59,7 @@
       "mode": "automated",
       "branch": "claude/sharp-ritchie-xs7spd",
       "pr": 54,
-      "expires_at": "2026-11-28T23:25:36.000Z"
+      "expires_at": "2026-11-28T23:26:45.000Z"
     },
     "40": {
       "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
@@ -67,7 +67,7 @@
       "mode": "automated",
       "branch": "claude/sharp-ritchie-xs7spd",
       "pr": 54,
-      "expires_at": "2026-11-28T23:25:36.000Z"
+      "expires_at": "2026-11-28T23:26:45.000Z"
     },
     "42": {
       "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
@@ -75,7 +75,7 @@
       "mode": "automated",
       "branch": "claude/sharp-ritchie-xs7spd",
       "pr": 54,
-      "expires_at": "2026-11-28T23:25:36.000Z"
+      "expires_at": "2026-11-28T23:26:45.000Z"
     },
     "51": {
       "owner": "colombo-muse-google-sign-in-20261128",
@@ -91,7 +91,7 @@
       "mode": "automated",
       "branch": "claude/sharp-ritchie-xs7spd",
       "pr": 54,
-      "expires_at": "2026-11-28T23:25:36.000Z"
+      "expires_at": "2026-11-28T23:26:45.000Z"
     }
   }
 }
