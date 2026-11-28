@@ -137,6 +137,10 @@ class AdminOAuthTests(unittest.TestCase):
         config = staging_config(origin, directory, pilot_emails=(pilot_email, "former@example.test"),
                                 admin_email="former@example.test", test_account_emails=(pilot_email,),
                                 admin_oauth=True)
+        # Upgrade path: the retired owner login already held the admin role on
+        # the workspace the first configured admin takes over.
+        with Store(config.database).session(write=True) as db:
+            db.execute("INSERT INTO admin_roles VALUES (?)", (STAGING_WORKSPACE,))
 
         def browser(cfg):
             return TestClient(create_app(cfg.database, staging=cfg), base_url=origin, follow_redirects=False)
@@ -149,6 +153,9 @@ class AdminOAuthTests(unittest.TestCase):
         with browser(config) as former:
             self.assertEqual(sign_in(former, origin, "former@example.test").status_code, 303)
             self.assertEqual(former.get("/admin").status_code, 200)
+            with Store(config.database).session() as db:
+                origin_row = db.execute("SELECT principal, from_setting FROM admin_bootstrap").fetchone()
+            self.assertEqual(tuple(origin_row), (STAGING_WORKSPACE, 1))
             client_id = former.post("/admin-oauth/register", json={
                 "redirect_uris": [callback], "token_endpoint_auth_method": "none",
                 "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],

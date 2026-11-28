@@ -72,7 +72,7 @@ class PilotAccounts:
         """
         with self.store.session(write=True) as db:
             previous = db.execute("SELECT principal, from_setting FROM admin_bootstrap WHERE id = 1").fetchone()
-            workspace = self._ensure_admin(db) if self.admin_email else None
+            workspace, created = self._ensure_admin(db) if self.admin_email else (None, False)
             if previous and previous["principal"] != workspace and previous["from_setting"]:
                 AdminRoles.revoke(db, previous["principal"], role=True)
                 LOGGER.warning("Revoked the admin role granted by a previous AGENTCOLLAB_ADMIN_EMAIL")
@@ -82,15 +82,18 @@ class PilotAccounts:
             if previous and previous["principal"] == workspace:
                 db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
                 return
-            had_role = AdminRoles.active(db, workspace)
+            # Only an account that already existed can hold an explicit grant. A new
+            # account that takes over railway-staging may find the retired owner
+            # login's role there; that role is the setting's to grant and revoke.
+            explicit = not created and AdminRoles.active(db, workspace)
             db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
             db.execute("""
                 INSERT INTO admin_bootstrap (id, principal, from_setting) VALUES (1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET principal = excluded.principal, from_setting = excluded.from_setting
-            """, (workspace, 0 if had_role else 1))
+            """, (workspace, 0 if explicit else 1))
 
     def _ensure_admin(self, db):
-        """The configured admin's workspace, creating the account if needed."""
+        """(workspace, created) for the configured admin, creating the account if needed."""
         row = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
                          (self.admin_email,)).fetchone()
         if row is None:
@@ -99,9 +102,8 @@ class PilotAccounts:
             workspace = f"pilot-{uuid4()}" if legacy_taken else STAGING_WORKSPACE
             db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)", (self.admin_email, workspace, NO_PASSWORD))
             db.execute("DELETE FROM pilot_links WHERE email = ?", (self.admin_email,))
-        else:
-            workspace = row["workspace"]
-        return workspace
+            return workspace, True
+        return row["workspace"], False
 
     def account_state(self, email):
         """'account', 'invited' or None for an address typed on the sign-in page."""
