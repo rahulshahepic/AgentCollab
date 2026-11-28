@@ -72,6 +72,10 @@ class Store:
                     grant_expires INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS admin_roles (principal TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS admin_bootstrap (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), principal TEXT NOT NULL,
+                    from_setting INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS admin_oauth_grants (
                     client_id TEXT PRIMARY KEY, principal TEXT NOT NULL
                         REFERENCES admin_roles(principal) ON DELETE CASCADE,
@@ -109,6 +113,11 @@ class Store:
                 db.execute("ALTER TABLE agents ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
             if not any(row["name"] == "last_error" for row in db.execute("PRAGMA table_info(event_outbox)")):
                 db.execute("ALTER TABLE event_outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+            grant_columns = {row["name"] for row in db.execute("PRAGMA table_info(oauth_grants)")}
+            if "previous_refresh_digest" not in grant_columns:
+                # The refresh token replaced by the latest rotation stays usable briefly (#38).
+                db.execute("ALTER TABLE oauth_grants ADD COLUMN previous_refresh_digest TEXT")
+                db.execute("ALTER TABLE oauth_grants ADD COLUMN previous_refresh_expires INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def session(self, *, write=False):
@@ -299,7 +308,7 @@ class Store:
             )
         return reply_id
 
-    def inbox(self, workspace, recipient, *, message_id=None, cursor=None):
+    def inbox(self, workspace, recipient, *, message_id=None, cursor=None, unread_only=False):
         with self.session(write=True) as db:
             self.active_agent(db, workspace, recipient)
             conditions = ["m.workspace = ?", "m.recipient = ?",
@@ -308,6 +317,8 @@ class Store:
             if message_id is not None:
                 conditions.append("m.id = ?")
                 parameters.append(message_id)
+            if unread_only:
+                conditions.append("m.fetched IS NULL")
             if cursor is not None:
                 anchor = db.execute(
                     "SELECT created FROM messages WHERE workspace = ? AND recipient = ? AND id = ?",
@@ -320,13 +331,19 @@ class Store:
             clause = " AND ".join(conditions)
             rows = db.execute(f"""
                 SELECT m.id, m.sender AS sender_id, a.name AS sender, m.body AS text,
-                       m.reply_to, m.created
+                       m.reply_to, m.created, m.fetched AS fetched_at, r.id AS reply_id
                 FROM messages m JOIN agents a ON a.id = m.sender
+                LEFT JOIN messages r ON r.reply_to = m.id
                 WHERE {clause} ORDER BY m.created DESC, m.id DESC LIMIT 51
                 """, parameters).fetchall()
             if message_id is not None and not rows:
                 raise StoreError("Message is unavailable.")
-            messages = [dict(row, type="reply" if row['reply_to'] else "request") for row in rows[:50]]
+            # fetched_at is the earlier fetch, if any; replied says whether this agent answered.
+            messages = [
+                dict(row, type="reply" if row['reply_to'] else "request",
+                     replied=row['reply_id'] is not None)
+                for row in rows[:50]
+            ]
             db.executemany(
                 "UPDATE messages SET fetched = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
                 "WHERE id = ? AND fetched IS NULL", ((message['id'],) for message in messages),

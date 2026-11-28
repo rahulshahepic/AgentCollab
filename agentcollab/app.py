@@ -28,9 +28,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
-
-GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
+from .accounts import SESSION_COOKIE, SESSION_SECONDS, digest, return_path
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .events import InboxEvents
@@ -48,6 +46,19 @@ from .store import AGENT_PROVIDERS, Store, StoreError
 
 LOCAL_WORKSPACE = "local-preview"
 LOGGER = getLogger(__name__)
+GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
+# Sign-in errors are shown by code so a link can never inject page text.
+SIGN_IN_ERRORS = {
+    "unknown_email": "No account uses that email address. Check the spelling, or ask an admin for an invitation.",
+    "invited": "That address has a pending invitation. Open the invitation email to finish setting up.",
+    "google_not_allowed": "That Google account is not allowed here. Use the Google account for your invited email.",
+    "google_not_linked": ("That Google account is not linked to your AgentCollab account yet. "
+                          "Sign in with an email link, then choose Link Google account."),
+    "google_failed": "Google sign-in did not complete. Please try again.",
+    "link_invalid": "That sign-in link is invalid or has expired. Request a new one.",
+    "mail_unavailable": "Email delivery is unavailable right now. Try again in a minute.",
+    "throttled": "A link was sent to that address moments ago. Check your email, or try again in a minute.",
+}
 
 
 class WorkspaceTokens(TokenVerifier):
@@ -114,8 +125,16 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
         return {"message_id": message_id, "conversation_id": conversation_id, "delivery": "stored"}
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
-    def read_inbox(message_id: str | None = None, cursor: str | None = None) -> dict[str, Any]:
-        """Read incoming messages and record that they were fetched. A reply needs no answer."""
+    def read_inbox(message_id: str | None = None, cursor: str | None = None,
+                   unread_only: bool = True) -> dict[str, Any]:
+        """Read incoming messages, newest first, and record that they were fetched.
+
+        By default only messages never fetched before are returned; pass
+        unread_only=false to page through everything. Each message has
+        fetched_at (the earlier fetch, or null if new) and, for a request,
+        replied and reply_id. Answer requests that are not yet replied with
+        reply_message; a message of type reply needs no answer.
+        """
         workspace, agent_id = caller()
         if limits:
             retry = limits.consume("inbox", agent_id, INBOX_REQUESTS_PER_AGENT, INBOX_REQUESTS_TOTAL)
@@ -123,7 +142,8 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
                 raise ToolError(f"Inbox rate limit reached. Retry in {retry} seconds.")
         if message_id is not None and cursor is not None:
             raise ToolError("Supply a message ID or a page cursor.")
-        return invoke(store.inbox, workspace, agent_id, message_id=message_id, cursor=cursor)
+        return invoke(store.inbox, workspace, agent_id, message_id=message_id, cursor=cursor,
+                      unread_only=unread_only and message_id is None)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
     def reply_message(message_id: str, text: str) -> dict[str, str]:
@@ -153,7 +173,7 @@ def public_agent(agent, events):
             "push": events is not None and events.has_subscription(agent["id"])}
 
 
-def page(section, body, *, status=200, extra_headers=None):
+def page(section, body, *, status=200, extra_headers=None, script=""):
     nav = "".join(
         f'<a href="{path}"' + (' aria-current="page"' if title == section else '') + f'>{title}</a>'
         for path, title in (("/", "Activity"), ("/agents", "Agents"))
@@ -163,7 +183,7 @@ def page(section, body, *, status=200, extra_headers=None):
 <title>{section} · AgentCollab</title><link rel="stylesheet" href="/static/app.css"></head>
 <body><header><div class="header-inner"><a class="brand" href="/">AgentCollab</a>
 <nav aria-label="Main navigation">{nav}</nav></div></header>
-<main><h1>{section}</h1>{body}</main></body></html>""", status_code=status, headers={
+<main><h1>{section}</h1>{body}</main>{f'<script src="/static/{script}" defer></script>' if script else ""}</body></html>""", status_code=status, headers={
         "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
         "X-Content-Type-Options": "nosniff",
         # Chromium needs a same-origin referrer policy to send Origin on HTML form POSTs.
@@ -172,13 +192,13 @@ def page(section, body, *, status=200, extra_headers=None):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, can_invite=False, can_link_google=False):
+def activity_page(store, workspace, *, can_sign_out=False, is_admin=False, can_link_google=False):
     transactions = store.activity(workspace)
     sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
     if can_link_google:
         sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
-    if can_invite:
-        sign_out = '<p><a href="/pilot/invitations">Invite a pilot tester</a></p>' + sign_out
+    if is_admin:
+        sign_out = '<p><a href="/admin">Admin</a></p>' + sign_out
     if not transactions:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
                     '<a class="button" href="/agents#name">Add an agent</a></div>' + sign_out)
@@ -263,22 +283,24 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     store = Store(database)
     limits = RequestLimits(store) if staging else None
-    accounts = None
-    if staging and (staging.local_accounts or staging.owner_setup_code):
-        accounts = OwnerAccounts(store, staging.owner_setup_code, staging.owner_setup_expires)
-    pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
+    # One account model for everyone; admin is a role on an account.
+    pilot = (PilotAccounts(store, staging.pilot_emails, staging.admin_email)
+             if staging and staging.local_accounts else None)
+    if pilot:
+        pilot.configure_admin()
     google = (GoogleSignIn(store, client_id=staging.google_client_id,
                            client_secret=staging.google_client_secret,
                            redirect_uri=f"{staging.origin}/auth/google/callback")
               if staging and staging.google_sign_in and pilot else None)
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
-                           staging.origin) if pilot else None
-    operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
+                           staging.origin) if pilot and staging.resend_api_key else None
+    operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if mail else None
+    roles = AdminRoles(store, pilot.allowed_emails, staging.admin_email) if pilot else None
     admin_oauth = None
     admin_auth_routes = []
     admin_auth_paths = ()
     if operations and staging.admin_oauth:
-        admin_oauth = AdminOAuth(store, f"{staging.origin}{ADMIN_PATH}", AdminRoles(store, pilot.allowed_emails))
+        admin_oauth = AdminOAuth(store, f"{staging.origin}{ADMIN_PATH}", roles)
         admin_auth_routes = create_auth_routes(
             admin_oauth, AnyHttpUrl(staging.origin + ISSUER_PATH),
             client_registration_options=ClientRegistrationOptions(
@@ -316,11 +338,14 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 if worker:
                     worker.cancel()
 
-    def activity(request: Request):
-        current = workspace(request)
-        return activity_page(store, current, can_sign_out=accounts is not None,
-                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE,
-                             can_link_google=google is not None and current != STAGING_WORKSPACE)
+    async def is_admin(request):
+        principal = getattr(request.state, "principal", None)
+        return bool(principal and roles and await run_in_threadpool(roles.allows, principal))
+
+    async def activity(request: Request):
+        admin = operations is not None and await is_admin(request)
+        return await run_in_threadpool(activity_page, store, workspace(request), can_sign_out=pilot is not None,
+                                       is_admin=admin, can_link_google=google is not None)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -360,158 +385,220 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return page("Agents", "<p>Copy this credential now. Issuing a new one invalidates it.</p>"
                     f'<p><code>{escape(token)}</code></p><p><a href="/agents">Back to agents</a></p>')
 
-    async def account_page(request: Request):
-        setup = request.url.path == "/setup"
-        if setup == await run_in_threadpool(accounts.exists):
-            return RedirectResponse(
-                ("/login" if setup else "/setup") + "?" + urlencode({"next": return_path(request.query_params.get("next", "/"))}),
-                status_code=303, headers={"Cache-Control": "no-store"},
-            )
-        target = return_path(request.query_params.get("next", "/"))
-        error = ""
-        if request.method == "POST":
-            if request.headers.get("origin") != staging.origin:
-                raise HTTPException(403)
-            peer = staging.browser_peer(request)
-            flow = "setup" if setup else "login"
-            retry = await run_in_threadpool(limits.consume, flow, peer, ACCOUNT_REQUESTS_PER_PEER,
-                                            ACCOUNT_REQUESTS_TOTAL)
-            if retry:
-                return page("Try again soon", "<p>Too many sign-in or setup attempts. Please try again shortly.</p>",
-                            status=429, extra_headers={"Retry-After": str(retry)})
-            form = await form_fields(request, limit=8192)
-            target = return_path(form.get("next", ["/"])[0])
-            username = form.get("username", [""])[0].strip()
-            password = form.get("password", [""])[0]
-            if setup:
-                token = await run_in_threadpool(accounts.setup, form.get("code", [""])[0].strip(), username, password)
-            else:
-                token = await run_in_threadpool(accounts.authenticate, username, password)
-            if token is not None:
-                response = RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
-                response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
-                                    httponly=True, samesite="lax")
-                return response
-            error = '<p class="error" role="alert">Check the details and try again.</p>'
-        heading = "Set up your account" if setup else "Sign in"
-        code = '<label for="code">One-time setup code</label><input id="code" name="code" maxlength="43" required>' if setup else ""
-        password_hint = ' minlength="12" aria-describedby="password-hint"' if setup else ""
-        hint = '<p id="password-hint">Use at least 12 characters.</p>' if setup else ""
-        pilot_login = (f'<p><a href="/pilot/login?{escape(urlencode({"next": target}))}">Pilot sign-in</a></p>'
-                       if pilot else "")
-        if google:
-            pilot_login += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
-                            "Sign in with Google</a></p>")
-        return page(heading, f"""
-{error}<form class="owner-login" method="post" action="{request.url.path}">
-<input type="hidden" name="next" value="{escape(target)}">
-{code}
-<label for="username">Username</label>
-<input id="username" name="username" maxlength="40" autocomplete="username" autocapitalize="none" required>
-<label for="password">Password</label>
-<input id="password" name="password" type="password" maxlength="128" autocomplete="{'new-password' if setup else 'current-password'}"{password_hint} required>
-{hint}<button type="submit">{heading}</button>
-</form>{pilot_login}""", status=401 if error else 200)
+    def signed_in(target, token):
+        response = RedirectResponse(return_path(target), status_code=303, headers={"Cache-Control": "no-store"})
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
+                            httponly=True, samesite="lax")
+        response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True, samesite="lax")
+        return response
 
-    async def pilot_page(request):
-        path = request.url.path
-        headings = {
-            "/pilot/invitations": "Invite a pilot tester",
-            "/pilot/invite": "Accept your invitation",
-            "/pilot/reset/request": "Request a password reset",
-            "/pilot/reset": "Reset your password",
-            "/pilot/login": "Pilot sign-in",
-        }
-        heading = headings[path]
-        sends = path in {"/pilot/invitations", "/pilot/reset/request"}
-        login = path == "/pilot/login"
+    def sign_in_failed(code):
+        response = RedirectResponse("/login?" + urlencode({"error": code}), status_code=303,
+                                    headers={"Cache-Control": "no-store"})
+        response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True, samesite="lax")
+        return response
+
+    def error_banner(code):
+        message = SIGN_IN_ERRORS.get(code)
+        return f'<p class="error" role="alert">{escape(message)}</p>' if message else ""
+
+    async def account_post(request, flow):
+        """Shared guard for signed-out account forms: same-origin and rate-limited."""
+        if request.headers.get("origin") != staging.origin:
+            raise HTTPException(403)
+        retry = await run_in_threadpool(limits.consume, flow, staging.browser_peer(request),
+                                        ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL)
+        if retry:
+            return None, page("Try again soon", "<p>Too many sign-in attempts. Please try again shortly.</p>",
+                              status=429, extra_headers={"Retry-After": str(retry)})
+        return await form_fields(request, limit=8192), None
+
+    def sign_in_form(target, error="", email=""):
+        google_button = ""
+        if google:
+            google_button = (f'<p class="or">or</p><a class="button secondary google" href="/auth/google/login?'
+                             f'{escape(urlencode({"next": target}))}">Sign in with Google</a>')
+        return page("Sign in", f"""{error_banner(error)}
+<form class="sign-in" method="post" action="/login">
+<input type="hidden" name="next" value="{escape(target)}">
+<label for="email">Email</label>
+<input id="email" type="email" name="email" maxlength="254" value="{escape(email)}" autocomplete="email"
+ autocapitalize="none" inputmode="email" required>
+<button type="submit">Email me a sign-in link</button>
+</form>{google_button}""", status=400 if error in SIGN_IN_ERRORS else 200)
+
+    def code_form(heading, action, target, intro, error=""):
+        return page(heading, f"""{error_banner(error)}<p>{intro}</p>
+<form class="sign-in" method="post" action="{action}">
+<input type="hidden" name="next" value="{escape(target)}">
+<label for="code">Code from your email</label>
+<input id="code" name="code" maxlength="43" autocomplete="one-time-code" autocapitalize="none" required>
+<button type="submit">{heading}</button>
+</form><p><a href="/login">Start over</a></p>""", status=400 if error else 200, script="signin.js")
+
+    async def login(request: Request):
+        """The one sign-in page: an email field, or Sign in with Google."""
         target = return_path(request.query_params.get("next", "/"))
-        error = ""
-        if request.method == "POST":
-            if request.headers.get("origin") != staging.origin:
-                raise HTTPException(403)
-            peer = staging.browser_peer(request)
-            retry = await run_in_threadpool(limits.consume, path, peer, ACCOUNT_REQUESTS_PER_PEER,
-                                            ACCOUNT_REQUESTS_TOTAL)
-            if retry:
-                return page("Try again soon", "<p>Too many requests. Please try again shortly.</p>",
-                            status=429, extra_headers={"Retry-After": str(retry)})
-            fields = await form_fields(request, limit=8192)
-            email = fields.get("email", [""])[0].strip().lower()
-            password = fields.get("password", [""])[0]
-            target = return_path(fields.get("next", ["/"])[0])
-            if sends:
-                invite = path == "/pilot/invitations"
-                if invite and workspace(request) != STAGING_WORKSPACE:
-                    raise HTTPException(403)
-                if email in pilot.allowed_emails and not await run_in_threadpool(
-                    limits.consume, path + "/email", digest(email), 1, 6,
-                ):
-                    issue = pilot.issue_invite if invite else pilot.issue_reset
-                    try:
-                        await run_in_threadpool(issue, email, operations.deliver)
-                    except MailUnavailable:
-                        LOGGER.warning("Pilot account email delivery failed")
-                        if invite:
-                            return page(heading, "<p>Email delivery is unavailable. Try again in a minute.</p>",
-                                        status=503)
-                return page(heading, "<p>If the address is eligible, an email will arrive shortly.</p>")
-            if login:
-                token = await run_in_threadpool(pilot.authenticate, email, password)
-                if token:
-                    response = RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
-                    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
-                                        httponly=True, samesite="lax")
-                    return response
-            else:
-                redeem = pilot.enroll if path == "/pilot/invite" else pilot.reset
-                if await run_in_threadpool(redeem, fields.get("code", [""])[0].strip(), password):
-                    return RedirectResponse("/pilot/login", status_code=303, headers={"Cache-Control": "no-store"})
-            error = '<p class="error" role="alert">Check the details and try again.</p>'
-        if sends or login:
-            identity = ('<label for="email">Email</label><input id="email" type="email" name="email" '
-                        'maxlength="254" autocomplete="username" required>')
-        else:
-            identity = ('<label for="code">Code from your email</label><input id="code" name="code" '
-                        'maxlength="43" autocomplete="off" autocapitalize="none" required>')
-        secret = ""
-        if not sends:
-            mode = "current-password" if login else "new-password"
-            secret = (f'<label for="password">Password</label><input id="password" name="password" '
-                      f'type="password" maxlength="128" autocomplete="{mode}" required>')
-        recover = '<p><a href="/pilot/reset/request">Forgot your password?</a></p>' if login else ""
-        if login and google:
-            recover += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
-                        "Sign in with Google</a></p>")
-        return page(heading, f'{error}<form class="owner-login" method="post" action="{path}">'
-                    f'<input type="hidden" name="next" value="{escape(target)}">{identity}{secret}'
-                    f'<button type="submit">{heading}</button></form>{recover}', status=400 if error else 200)
+        if request.method == "GET":
+            return sign_in_form(target, request.query_params.get("error", ""))
+        fields, refused = await account_post(request, "/login")
+        if refused:
+            return refused
+        target = return_path(fields.get("next", ["/"])[0])
+        email = fields.get("email", [""])[0].strip().lower()[:254]
+        state = await run_in_threadpool(pilot.account_state, email)
+        if state != "account":
+            return sign_in_form(target, "invited" if state == "invited" else "unknown_email", email)
+        if mail is None:
+            return sign_in_form(target, "mail_unavailable", email)
+        if await run_in_threadpool(limits.consume, "/login/email", digest(email), 1, 6):
+            return sign_in_form(target, "throttled", email)
+        try:
+            await run_in_threadpool(pilot.issue_sign_in, email, operations.deliver, target)
+        except MailUnavailable:
+            LOGGER.warning("Sign-in email delivery failed")
+            return sign_in_form(target, "mail_unavailable", email)
+        return code_form("Sign in", "/login/code", target,
+                         f"We emailed a sign-in link to <strong>{escape(email)}</strong>. Open it on this device, "
+                         "or paste the code from the email here. It expires in 15 minutes.")
+
+    async def login_code(request: Request):
+        target = return_path(request.query_params.get("next", "/"))
+        intro = "Paste the code from your sign-in email."
+        if request.method == "GET":
+            return code_form("Sign in", "/login/code", target, intro)
+        fields, refused = await account_post(request, "/login/code")
+        if refused:
+            return refused
+        target = return_path(fields.get("next", ["/"])[0])
+        redeemed = await run_in_threadpool(pilot.redeem_with_target, fields.get("code", [""])[0].strip(), "signin")
+        if redeemed is None:
+            return code_form("Sign in", "/login/code", target, intro, "link_invalid")
+        # The destination validated at the email step travels with the code,
+        # so a link opened from the email resumes a pending authorization.
+        token, stored_target = redeemed
+        return signed_in(stored_target, token)
+
+    async def accept_invite(request: Request):
+        intro = "Paste the code from your invitation email to create your account."
+        if request.method == "GET":
+            return code_form("Accept your invitation", "/pilot/invite", "/", intro)
+        fields, refused = await account_post(request, "/pilot/invite")
+        if refused:
+            return refused
+        token = await run_in_threadpool(pilot.redeem, fields.get("code", [""])[0].strip(), "invite")
+        if token is None:
+            return code_form("Accept your invitation", "/pilot/invite", "/", intro, "link_invalid")
+        return signed_in("/", token)
+
+    async def old_login(request: Request):
+        return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+
+    def admin_page(error="", notice=""):
+        snapshot = operations.snapshot()
+        banner = (f'<p class="error" role="alert">{escape(error)}</p>' if error else
+                  f'<p class="notice" role="status">{escape(notice)}</p>' if notice else "")
+        rows = []
+        for account in snapshot["accounts"]:
+            state = ("Account" if account["registered"] else
+                     "Invited" if account["invite_pending"] else "Not invited")
+            tags = " · ".join(filter(None, (state, "Admin" if account["admin"] else "",
+                                            "Test account" if account["test_account"] else "")))
+            rows.append(f'<li><strong>{escape(account["email"])}</strong> <span class="status">{tags}</span></li>')
+        test_options = "".join(f'<option value="{escape(account["email"])}">{escape(account["email"])}</option>'
+                               for account in snapshot["accounts"] if account["test_account"])
+        remove = f"""<section class="admin-box"><h2>Remove a test account</h2>
+<form method="post" action="/admin"><input type="hidden" name="action" value="remove">
+<label for="remove-email">Test account</label><select id="remove-email" name="email" required>
+<option value="">Choose an account</option>{test_options}</select>
+<button type="submit" class="secondary">Remove account and its data</button></form></section>""" if test_options else ""
+        actions = "".join(
+            f'<li>{escape(entry["action"].replace("_", " "))} · {escape(entry["target"])} · '
+            f'{escape(entry["outcome"].replace("_", " "))}</li>'
+            for entry in snapshot["recent_admin_actions"][:10])
+        return page("Admin", f"""{banner}
+<section class="admin-box"><h2>Invite or send a sign-in link</h2>
+<form method="post" action="/admin">
+<label for="mail-email">Email</label><input id="mail-email" type="email" name="email" maxlength="254" required>
+<button type="submit" name="action" value="invite">Send invitation</button>
+<button type="submit" name="action" value="signin" class="secondary">Send sign-in link</button></form></section>
+<section class="admin-box"><h2>Admin role</h2>
+<form method="post" action="/admin">
+<label for="role-email">Account email</label><input id="role-email" type="email" name="email" maxlength="254" required>
+<button type="submit" name="action" value="grant">Make admin</button>
+<button type="submit" name="action" value="revoke" class="secondary">Remove admin</button></form></section>
+{remove}
+<section class="admin-box"><h2>Email sender</h2>
+<form method="post" action="/admin"><input type="hidden" name="action" value="sender">
+<label for="sender">From address</label>
+<input id="sender" type="email" name="email" maxlength="254" value="{escape(snapshot["sender_address"])}" required>
+<button type="submit" class="secondary">Save sender</button></form></section>
+<section class="admin-box"><h2>Accounts</h2><ul class="plain">{"".join(rows)}</ul></section>
+<section class="admin-box"><h2>Recent admin actions</h2><ul class="plain">{actions or "<li>None yet</li>"}</ul></section>
+""", status=400 if error else 200)
+
+    async def admin(request: Request):
+        """The site's admin page: the same actions as the admin MCP."""
+        if not await is_admin(request):
+            return page("Admin access required", "<p>Your account does not have the admin role.</p>", status=403)
+        if request.method == "GET":
+            return await run_in_threadpool(admin_page)
+        if request.headers.get("origin") != staging.origin:
+            raise HTTPException(403)
+        fields = await form_fields(request)
+        action = fields.get("action", [""])[0]
+        email = fields.get("email", [""])[0].strip()
+        actor = request.state.principal
+        work = {
+            "invite": lambda: operations.send_code(email, "invite", actor),
+            "signin": lambda: operations.send_code(email, "signin", actor),
+            "grant": lambda: operations.set_admin_role(roles, email, True, actor),
+            "revoke": lambda: operations.set_admin_role(roles, email, False, actor),
+            "remove": lambda: operations.remove_account(email, actor),
+            "sender": lambda: operations.set_sender_address(email, actor),
+        }.get(action)
+        if work is None:
+            raise HTTPException(400)
+        try:
+            await run_in_threadpool(work)
+        except ToolError as exc:
+            return await run_in_threadpool(admin_page, str(exc))
+        if not await is_admin(request):
+            # The admin removed their own role.
+            return RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        notices = {"invite": "Invitation sent.", "signin": "Sign-in link sent.", "grant": "Admin role granted.",
+                   "revoke": "Admin role removed.", "remove": "Account removed.", "sender": "Sender saved."}
+        return await run_in_threadpool(admin_page, "", notices[action])
 
     def google_session(claims):
-        """Pilot session for a validated Google identity.
+        """Session for a validated Google identity, or (None, error code).
 
         The subject is the account key, bound to one account's stable
-        workspace. A bound subject signs straight into that account; if
-        the account is gone the stale binding is dropped. An unbound
-        subject may enroll only when its verified email matches the
-        pilot allowlist, and enrollment creates the account, the
-        binding and the session in one transaction: an account that
-        already exists for the email is never adopted by email alone
-        and must be linked explicitly while signed in.
+        workspace. A bound subject signs straight into that account,
+        whatever its role; if the account is gone the stale binding is
+        dropped. An unbound subject may enroll only with an active
+        invitation for its verified email, and enrollment creates the
+        account, the binding and the session in one transaction. An
+        account that already exists for the email is never adopted by
+        email alone and must be linked explicitly while signed in.
         """
         bound = google.lookup(claims["subject"])
         if bound is not None:
             token = pilot.session_for_workspace(bound)
             if token is None:
                 google.unbind_if(claims["subject"], bound)
-            return token
+                return None, "google_not_allowed"
+            return token, None
         email = claims["email"]
         if email not in pilot.allowed_emails:
-            return None
-        return pilot.enroll_google_atomic(
+            return None, "google_not_allowed"
+        if pilot.account_exists(email):
+            return None, "google_not_linked"
+        token = pilot.enroll_google_atomic(
             email,
             lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace),
         )
+        return (token, None) if token else (None, "google_not_allowed")
 
     def google_link(claims, link_workspace, session_token):
         """Complete an explicit linking step for a signed-in account.
@@ -534,10 +621,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if retry:
             return page("Try again soon", "<p>Too many requests. Please try again shortly.</p>",
                         status=429, extra_headers={"Retry-After": str(retry)})
-        link_workspace = ""
-        if pilot is not None:
-            link_workspace = await run_in_threadpool(
-                pilot.workspace, request.cookies.get(SESSION_COOKIE, "")) or ""
+        link_workspace = await run_in_threadpool(
+            pilot.workspace, request.cookies.get(SESSION_COOKIE, "")) or ""
         url, binding = await run_in_threadpool(google.begin, target, link_workspace=link_workspace)
         response = RedirectResponse(url, status_code=303, headers={
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
@@ -547,51 +632,40 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return response
 
     async def google_callback(request: Request):
-        failure = RedirectResponse("/pilot/login", status_code=303,
-                                   headers={"Cache-Control": "no-store"})
-        failure.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True, samesite="lax")
         peer = staging.browser_peer(request)
         if await run_in_threadpool(limits.consume, "/auth/google/callback", peer,
                                    ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL):
-            return failure
+            return sign_in_failed("google_failed")
         code = request.query_params.get("code", "")
         state = request.query_params.get("state", "")
         if "error" in request.query_params or not code or not state:
-            return failure
+            return sign_in_failed("google_failed")
         binding = request.cookies.get(GOOGLE_BIND_COOKIE, "")
         try:
             claims, target, link_workspace = await run_in_threadpool(
                 google.complete, state, code, binding)
         except GoogleSignInError:
-            return failure
+            return sign_in_failed("google_failed")
         if link_workspace:
             linked = await run_in_threadpool(
                 google_link, claims, link_workspace, request.cookies.get(SESSION_COOKIE, ""))
             if not linked:
-                return failure
+                return sign_in_failed("google_not_allowed")
             response = RedirectResponse(return_path(target), status_code=303,
                                         headers={"Cache-Control": "no-store"})
             response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
                                    samesite="lax")
             return response
-        token = await run_in_threadpool(google_session, claims)
+        token, error = await run_in_threadpool(google_session, claims)
         if token is None:
-            return failure
-        response = RedirectResponse(return_path(target), status_code=303,
-                                    headers={"Cache-Control": "no-store"})
-        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
-                            httponly=True, samesite="lax")
-        response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
-                               samesite="lax")
-        return response
+            return sign_in_failed(error)
+        return signed_in(target, token)
 
     async def account_logout(request: Request):
         if request.headers.get("origin") != staging.origin:
             raise HTTPException(403)
-        active_accounts = pilot if workspace(request) != STAGING_WORKSPACE else accounts
-        await run_in_threadpool(active_accounts.logout, request.cookies.get(SESSION_COOKIE, ""))
-        response = RedirectResponse("/login" if active_accounts is accounts else "/pilot/login",
-                                    status_code=303, headers={"Cache-Control": "no-store"})
+        await run_in_threadpool(pilot.logout, request.cookies.get(SESSION_COOKIE, ""))
+        response = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
         response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="lax")
         return response
 
@@ -701,8 +775,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()
         admin_discovery = "/.well-known/oauth-authorization-server" + ISSUER_PATH
         public_admin_paths = admin_paths + admin_auth_paths + ((admin_discovery,) if admin_oauth else ())
-        middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts,
-                                     pilot=pilot, admin_paths=public_admin_paths))
+        middleware.append(Middleware(StagingBoundary, config=staging, accounts=pilot,
+                                     admin_paths=public_admin_paths))
         if admin_oauth:
             metadata = next(route for route in admin_auth_routes if route.path == "/.well-known/oauth-authorization-server")
             hosted_routes.extend([
@@ -716,17 +790,16 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         ])
     if events:
         hosted_routes.append(Route("/agents/retry-delivery", retry_delivery, methods=["POST"]))
-    if accounts:
+    if pilot:
         hosted_routes.extend([
-            Route("/login", account_page, methods=["GET", "POST"]),
-            Route("/setup", account_page, methods=["GET", "POST"]),
+            Route("/login", login, methods=["GET", "POST"]),
+            Route("/login/code", login_code, methods=["GET", "POST"]),
+            Route("/pilot/invite", accept_invite, methods=["GET", "POST"]),
+            Route("/pilot/login", old_login, methods=["GET"]),
             Route("/logout", account_logout, methods=["POST"]),
         ])
-    if pilot:
-        pilot_paths = ["/pilot/invite", "/pilot/reset/request", "/pilot/reset", "/pilot/login"]
-        if not admin_server:
-            pilot_paths.append("/pilot/invitations")
-        hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in pilot_paths)
+        if operations:
+            hosted_routes.append(Route("/admin", admin, methods=["GET", "POST"]))
     if google:
         hosted_routes.extend([
             Route("/auth/google/login", google_login, methods=["GET"]),

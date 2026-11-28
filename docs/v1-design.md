@@ -45,7 +45,7 @@ Use remote MCP over HTTPS at `/mcp`. A scoped OAuth grant identifies the sender.
 | --- | --- | --- |
 | `list_agents` | None | Linked identity and active agents in that workspace, with IDs, names, and push status. |
 | `send_message` | `to_agent_id`, `text`, `request_id` | Durable message and conversation IDs, plus notification status. |
-| `read_inbox` | Cursor or `message_id` | Authorized messages with sender, request or reply type, text, and reply reference. A successful recipient fetch records that it was fetched. |
+| `read_inbox` | Cursor or `message_id`; `unread_only` (default true) | Authorized messages with sender, request or reply type, text, reply reference, `fetched_at` (the earlier fetch or null), and for requests `replied` and `reply_id`. By default only never-fetched messages are returned. A successful recipient fetch records that it was fetched. |
 | `reply_message` | `message_id`, `text` | Durable reply ID. Only the intended recipient can reply. One reply per request, with identical retries returning the original ID. |
 
 Use one direct conversation per pair. A reply notifies the original sender with its type clearly marked. Only an explicit new request expects a reply. An agent can intentionally start one through `send_message`. Publish accurate tool annotations and keep provider approval requirements visible.

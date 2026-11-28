@@ -1,4 +1,4 @@
-"""Configuration and owner authentication for the private Railway pilot."""
+"""Configuration and browser authentication for the private Railway pilot."""
 
 import re
 from base64 import b64decode
@@ -16,17 +16,20 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
-from .accounts import SESSION_COOKIE, TOKEN, return_path
+from .accounts import SESSION_COOKIE, return_path
 
 STAGING_WORKSPACE = "railway-staging"
 RAILWAY_HEALTH_HOST = "healthcheck.railway.app"
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+EMAIL = re.compile(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}")
 DNS_HOST = re.compile(rf"(?:{DNS_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 PUBLIC_PATHS = {
     "/health", "/mcp", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/register", "/token", "/revoke",
     "/auth/google/login", "/auth/google/callback",
 }
+# Signed-out pages of the single sign-in flow.
+SIGN_IN_PATHS = {"/login", "/login/code", "/pilot/invite", "/pilot/login", "/static/app.css", "/static/signin.js"}
 
 
 @dataclass(frozen=True)
@@ -35,8 +38,6 @@ class StagingConfig:
     port: int
     database: Path
     owner_password_hash: str = field(repr=False)
-    owner_setup_code: str = field(default="", repr=False)
-    owner_setup_expires: int = 0
     local_accounts: bool = False
     event_key: str = field(default="", repr=False)
     event_discovery_only: bool = False
@@ -48,6 +49,7 @@ class StagingConfig:
     admin_oauth: bool = False
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
+    admin_email: str = ""
 
     @property
     def google_sign_in(self):
@@ -92,12 +94,9 @@ class StagingConfig:
         if env.get("RAILWAY_ENVIRONMENT_NAME") != "staging":
             raise ValueError("This entry point requires the Railway staging environment.")
         password_hash = env.get("AGENTCOLLAB_OWNER_PASSWORD_SHA256", "")
-        code = env.get("AGENTCOLLAB_OWNER_SETUP_CODE", "")
-        expires = env.get("AGENTCOLLAB_OWNER_SETUP_EXPIRES_AT", "")
-        if (code or expires) and (not TOKEN.fullmatch(code) or not re.fullmatch(r"[0-9]{1,12}", expires)):
-            raise ValueError("Configure both the generated owner setup code and its Unix expiration.")
+        # The retired owner setup code (AGENTCOLLAB_OWNER_SETUP_*) is ignored.
         local_accounts = env.get("AGENTCOLLAB_LOCAL_ACCOUNTS") == "1"
-        if not local_accounts and not code and not re.fullmatch(r"[a-f0-9]{64}", password_hash):
+        if not local_accounts and not re.fullmatch(r"[a-f0-9]{64}", password_hash):
             raise ValueError("Configure the SHA-256 hash of a randomly generated owner password.")
         event_key = env.get("AGENTCOLLAB_EVENT_ENCRYPTION_KEY", "")
         event_discovery_only = env.get("AGENTCOLLAB_EVENT_DISCOVERY_ONLY") == "1"
@@ -109,10 +108,13 @@ class StagingConfig:
         pilot_emails = tuple(dict.fromkeys(email.strip().lower() for email in
             env.get("AGENTCOLLAB_PILOT_EMAILS", "").split(",") if email.strip()))
         resend_api_key = env.get("AGENTCOLLAB_PILOT_RESEND_KEY", "")
+        admin_email = env.get("AGENTCOLLAB_ADMIN_EMAIL", "").strip().lower()
+        pilot_emails = tuple(email for email in pilot_emails if email != admin_email)
         if pilot_emails and (not local_accounts or not resend_api_key or len(pilot_emails) > 3
-                             or any(not re.fullmatch(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}", email)
-                                    for email in pilot_emails)):
+                             or any(not EMAIL.fullmatch(email) for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
+        if admin_email and (not local_accounts or not resend_api_key or not EMAIL.fullmatch(admin_email)):
+            raise ValueError("The admin email needs local accounts, a sending key, and a valid address.")
         google_client_id = env.get("AGENTCOLLAB_GOOGLE_CLIENT_ID", "")
         google_client_secret = env.get("AGENTCOLLAB_GOOGLE_CLIENT_SECRET", "")
         if bool(google_client_id) != bool(google_client_secret):
@@ -136,11 +138,12 @@ class StagingConfig:
             env.get("RAILWAY_TCP_PROXY_DOMAIN") or env.get("RAILWAY_TCP_PROXY_PORT")
         )
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
-                   code, int(expires or 0), local_accounts, event_key, event_discovery_only,
+                   local_accounts, event_key, event_discovery_only,
                    trust_railway_edge=trust_railway_edge, pilot_emails=pilot_emails,
                    resend_api_key=resend_api_key, admin_token_hash=admin_token_hash,
                    test_account_emails=test_account_emails, admin_oauth=admin_oauth,
-                   google_client_id=google_client_id, google_client_secret=google_client_secret)
+                   google_client_id=google_client_id, google_client_secret=google_client_secret,
+                   admin_email=admin_email)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
@@ -155,13 +158,12 @@ class StagingConfig:
 
 
 class StagingBoundary:
-    """Require owner auth on web routes and leave MCP auth to the MCP SDK."""
+    """Require a signed-in account on web routes and leave MCP auth to the MCP SDK."""
 
-    def __init__(self, app, config, accounts, pilot=None, admin_paths=()):
+    def __init__(self, app, config, accounts, admin_paths=()):
         self.app = app
         self.config = config
         self.accounts = accounts
-        self.pilot = pilot
         self.admin_paths = admin_paths
 
     async def __call__(self, scope, receive, send):
@@ -176,26 +178,17 @@ class StagingBoundary:
             resource_path = "/mcp" if path == "/token" else "/admin-mcp"
             await self.exchange(scope, headers, receive, send, resource_path)
             return
-        elif (path in PUBLIC_PATHS or path in self.admin_paths
-              or (self.accounts and path in {"/login", "/setup", "/static/app.css"})
-              or (self.pilot and path in {"/pilot/invite", "/pilot/reset", "/pilot/reset/request", "/pilot/login"})):
+        elif path in PUBLIC_PATHS or path in self.admin_paths or (self.accounts and path in SIGN_IN_PATHS):
             await self.app(scope, receive, send)
             return
         elif self.accounts:
             request = Request(scope)
-            token = request.cookies.get(SESSION_COOKIE, "")
-            if await run_in_threadpool(self.accounts.valid, token):
-                request.state.workspace = STAGING_WORKSPACE
-                request.state.principal = STAGING_WORKSPACE
+            workspace = await run_in_threadpool(self.accounts.workspace, request.cookies.get(SESSION_COOKIE, ""))
+            if workspace:
+                request.state.workspace = workspace
+                request.state.principal = workspace
                 await self.app(scope, receive, send)
                 return
-            if self.pilot and path != "/pilot/invitations":
-                workspace = await run_in_threadpool(self.pilot.workspace, token)
-                if workspace:
-                    request.state.workspace = workspace
-                    request.state.principal = workspace
-                    await self.app(scope, receive, send)
-                    return
             if scope["method"] in {"GET", "HEAD"}:
                 destination = return_path(request.url.path + ("?" + request.url.query if request.url.query else ""))
                 response = RedirectResponse("/login?" + urlencode({"next": destination}), status_code=303,
