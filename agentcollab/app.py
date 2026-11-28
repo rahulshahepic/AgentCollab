@@ -29,9 +29,12 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
+
+GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .events import InboxEvents
+from .google_oidc import GoogleSignIn, GoogleSignInError
 from .oauth import SCOPE, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
 from .pilot_mail import MailUnavailable, ResendPilotMail
@@ -169,9 +172,11 @@ def page(section, body, *, status=200, extra_headers=None):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, can_invite=False):
+def activity_page(store, workspace, *, can_sign_out=False, can_invite=False, can_link_google=False):
     transactions = store.activity(workspace)
     sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
+    if can_link_google:
+        sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
     if can_invite:
         sign_out = '<p><a href="/pilot/invitations">Invite a pilot tester</a></p>' + sign_out
     if not transactions:
@@ -262,6 +267,10 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     if staging and (staging.local_accounts or staging.owner_setup_code):
         accounts = OwnerAccounts(store, staging.owner_setup_code, staging.owner_setup_expires)
     pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
+    google = (GoogleSignIn(store, client_id=staging.google_client_id,
+                           client_secret=staging.google_client_secret,
+                           redirect_uri=f"{staging.origin}/auth/google/callback")
+              if staging and staging.google_sign_in and pilot else None)
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
@@ -310,7 +319,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def activity(request: Request):
         current = workspace(request)
         return activity_page(store, current, can_sign_out=accounts is not None,
-                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE)
+                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE,
+                             can_link_google=google is not None and current != STAGING_WORKSPACE)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -389,6 +399,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         hint = '<p id="password-hint">Use at least 12 characters.</p>' if setup else ""
         pilot_login = (f'<p><a href="/pilot/login?{escape(urlencode({"next": target}))}">Pilot sign-in</a></p>'
                        if pilot else "")
+        if google:
+            pilot_login += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
+                            "Sign in with Google</a></p>")
         return page(heading, f"""
 {error}<form class="owner-login" method="post" action="{request.url.path}">
 <input type="hidden" name="next" value="{escape(target)}">
@@ -467,9 +480,110 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             secret = (f'<label for="password">Password</label><input id="password" name="password" '
                       f'type="password" maxlength="128" autocomplete="{mode}" required>')
         recover = '<p><a href="/pilot/reset/request">Forgot your password?</a></p>' if login else ""
+        if login and google:
+            recover += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
+                        "Sign in with Google</a></p>")
         return page(heading, f'{error}<form class="owner-login" method="post" action="{path}">'
                     f'<input type="hidden" name="next" value="{escape(target)}">{identity}{secret}'
                     f'<button type="submit">{heading}</button></form>{recover}', status=400 if error else 200)
+
+    def google_session(claims):
+        """Pilot session for a validated Google identity.
+
+        The subject is the account key, bound to one account's stable
+        workspace. A bound subject signs straight into that account; if
+        the account is gone the stale binding is dropped. An unbound
+        subject may enroll only when its verified email matches the
+        pilot allowlist, and enrollment creates the account, the
+        binding and the session in one transaction: an account that
+        already exists for the email is never adopted by email alone
+        and must be linked explicitly while signed in.
+        """
+        bound = google.lookup(claims["subject"])
+        if bound is not None:
+            token = pilot.session_for_workspace(bound)
+            if token is None:
+                google.unbind_if(claims["subject"], bound)
+            return token
+        email = claims["email"]
+        if email not in pilot.allowed_emails:
+            return None
+        return pilot.enroll_google_atomic(
+            email,
+            lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace),
+        )
+
+    def google_link(claims, link_workspace, session_token):
+        """Complete an explicit linking step for a signed-in account.
+
+        The pending transaction recorded the initiating account's
+        workspace; the callback re-validates the browser's pilot
+        session against that exact workspace in the same transaction
+        that writes the binding.
+        """
+        return pilot.link_google_atomic(
+            session_token, link_workspace,
+            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace),
+        )
+
+    async def google_login(request: Request):
+        target = return_path(request.query_params.get("next", "/"))
+        peer = staging.browser_peer(request)
+        retry = await run_in_threadpool(limits.consume, "/auth/google/login", peer,
+                                        ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL)
+        if retry:
+            return page("Try again soon", "<p>Too many requests. Please try again shortly.</p>",
+                        status=429, extra_headers={"Retry-After": str(retry)})
+        link_workspace = ""
+        if pilot is not None:
+            link_workspace = await run_in_threadpool(
+                pilot.workspace, request.cookies.get(SESSION_COOKIE, "")) or ""
+        url, binding = await run_in_threadpool(google.begin, target, link_workspace=link_workspace)
+        response = RedirectResponse(url, status_code=303, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        })
+        response.set_cookie(GOOGLE_BIND_COOKIE, binding, max_age=600, secure=True,
+                            httponly=True, samesite="lax")
+        return response
+
+    async def google_callback(request: Request):
+        failure = RedirectResponse("/pilot/login", status_code=303,
+                                   headers={"Cache-Control": "no-store"})
+        failure.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True, samesite="lax")
+        peer = staging.browser_peer(request)
+        if await run_in_threadpool(limits.consume, "/auth/google/callback", peer,
+                                   ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL):
+            return failure
+        code = request.query_params.get("code", "")
+        state = request.query_params.get("state", "")
+        if "error" in request.query_params or not code or not state:
+            return failure
+        binding = request.cookies.get(GOOGLE_BIND_COOKIE, "")
+        try:
+            claims, target, link_workspace = await run_in_threadpool(
+                google.complete, state, code, binding)
+        except GoogleSignInError:
+            return failure
+        if link_workspace:
+            linked = await run_in_threadpool(
+                google_link, claims, link_workspace, request.cookies.get(SESSION_COOKIE, ""))
+            if not linked:
+                return failure
+            response = RedirectResponse(return_path(target), status_code=303,
+                                        headers={"Cache-Control": "no-store"})
+            response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
+                                   samesite="lax")
+            return response
+        token = await run_in_threadpool(google_session, claims)
+        if token is None:
+            return failure
+        response = RedirectResponse(return_path(target), status_code=303,
+                                    headers={"Cache-Control": "no-store"})
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
+                            httponly=True, samesite="lax")
+        response.delete_cookie(GOOGLE_BIND_COOKIE, secure=True, httponly=True,
+                               samesite="lax")
+        return response
 
     async def account_logout(request: Request):
         if request.headers.get("origin") != staging.origin:
@@ -613,6 +727,11 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if not admin_server:
             pilot_paths.append("/pilot/invitations")
         hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in pilot_paths)
+    if google:
+        hosted_routes.extend([
+            Route("/auth/google/login", google_login, methods=["GET"]),
+            Route("/auth/google/callback", google_callback, methods=["GET"]),
+        ])
     if admin_app:
         hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(

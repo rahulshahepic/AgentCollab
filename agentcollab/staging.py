@@ -25,6 +25,7 @@ DNS_HOST = re.compile(rf"(?:{DNS_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 PUBLIC_PATHS = {
     "/health", "/mcp", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/register", "/token", "/revoke",
+    "/auth/google/login", "/auth/google/callback",
 }
 
 
@@ -45,6 +46,12 @@ class StagingConfig:
     admin_token_hash: str = field(default="", repr=False)
     test_account_emails: tuple[str, ...] = ()
     admin_oauth: bool = False
+    google_client_id: str = ""
+    google_client_secret: str = field(default="", repr=False)
+
+    @property
+    def google_sign_in(self):
+        return bool(self.google_client_id and self.google_client_secret)
 
     @property
     def host(self):
@@ -106,6 +113,13 @@ class StagingConfig:
                              or any(not re.fullmatch(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}", email)
                                     for email in pilot_emails)):
             raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
+        google_client_id = env.get("AGENTCOLLAB_GOOGLE_CLIENT_ID", "")
+        google_client_secret = env.get("AGENTCOLLAB_GOOGLE_CLIENT_SECRET", "")
+        if bool(google_client_id) != bool(google_client_secret):
+            raise ValueError("Configure both the Google client ID and its secret, or neither.")
+        if google_client_id and (not google_client_id.endswith(".apps.googleusercontent.com")
+                                 or len(google_client_id) > 128 or len(google_client_secret) > 256):
+            raise ValueError("Configure a valid Google OAuth client ID and secret.")
         admin_oauth = env.get("AGENTCOLLAB_ADMIN_OAUTH") == "1"
         admin_token_hash = "" if admin_oauth else env.get("AGENTCOLLAB_ADMIN_TOKEN_SHA256", "")
         test_account_emails = tuple(dict.fromkeys(email.strip().lower() for email in
@@ -125,7 +139,8 @@ class StagingConfig:
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
                    trust_railway_edge=trust_railway_edge, pilot_emails=pilot_emails,
                    resend_api_key=resend_api_key, admin_token_hash=admin_token_hash,
-                   test_account_emails=test_account_emails, admin_oauth=admin_oauth)
+                   test_account_emails=test_account_emails, admin_oauth=admin_oauth,
+                   google_client_id=google_client_id, google_client_secret=google_client_secret)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")

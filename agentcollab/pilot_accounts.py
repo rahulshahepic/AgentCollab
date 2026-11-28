@@ -14,6 +14,10 @@ INVITE_SECONDS = 48 * 60 * 60
 RESET_SECONDS = 30 * 60
 
 
+class _Rollback(Exception):
+    """Raised inside a write transaction to roll it back."""
+
+
 class PilotAccounts:
     def __init__(self, store, allowed_emails):
         self.store = store
@@ -110,6 +114,11 @@ class PilotAccounts:
         workspace = account["workspace"]
         AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
         AdminRoles.revoke(db, workspace, role=True)
+        # A Google identity bound to this account dies with the account,
+        # so a later account reusing the address inherits no sign-in.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                      " AND name = 'google_identities'").fetchone():
+            db.execute("DELETE FROM google_identities WHERE workspace = ?", (workspace,))
         db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
         db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
         db.execute("DELETE FROM oauth_grants WHERE agent_id IN (SELECT id FROM agents WHERE workspace = ?)",
@@ -180,11 +189,127 @@ class PilotAccounts:
             if not db.execute("SELECT 1 FROM pilot_accounts WHERE email = ? AND password_hash = ?",
                               (email, password_hash)).fetchone():
                 return None
-            token = token_urlsafe(32)
-            now = time()
-            db.execute("DELETE FROM pilot_sessions WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO pilot_sessions VALUES (?, ?, ?)", (digest(token), email, now + SESSION_SECONDS))
+            return self._new_session(db, email)
+
+    def _new_session(self, db, email):
+        token = token_urlsafe(32)
+        now = time()
+        db.execute("DELETE FROM pilot_sessions WHERE expires <= ?", (now,))
+        db.execute("INSERT INTO pilot_sessions VALUES (?, ?, ?)", (digest(token), email, now + SESSION_SECONDS))
         return token
+
+    def account_exists(self, email):
+        email = email.strip().lower()
+        with self.store.session() as db:
+            return db.execute(
+                "SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)
+            ).fetchone() is not None
+
+    def workspace_for_email(self, email):
+        email = email.strip().lower()
+        with self.store.session() as db:
+            row = db.execute(
+                "SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)
+            ).fetchone()
+        return row["workspace"] if row else None
+
+    def session_for_workspace(self, workspace):
+        """New pilot session for the account that owns a workspace.
+
+        Only for callers that established identity another way (a bound
+        Google subject). The workspace lookup and the session insert
+        happen in one write transaction, so an account removed and
+        replaced under the same email mid-flight can never receive the
+        session: the bound workspace either still owns the account in
+        this transaction or the call returns None.
+        """
+        with self.store.session(write=True) as db:
+            row = db.execute(
+                "SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)
+            ).fetchone()
+            if row is None or row["email"] not in self.allowed_emails:
+                return None
+            return self._new_session(db, row["email"])
+
+    def link_google_atomic(self, session_token, workspace, bind):
+        """Link a Google identity to the account behind a live session.
+
+        bind(db, workspace) runs in the same write transaction that
+        re-validates the session: the session must still exist, be
+        unexpired, and belong to the account that owns the workspace
+        recorded when the linking flow started. A logout, reset or
+        account replacement between initiation and callback therefore
+        aborts the link instead of binding to whatever account the
+        email refers to by then.
+        """
+        if not TOKEN.fullmatch(session_token or ""):
+            return False
+        try:
+            with self.store.session(write=True) as db:
+                row = db.execute(
+                    "SELECT email FROM pilot_sessions WHERE digest = ? AND expires > ?",
+                    (digest(session_token), time()),
+                ).fetchone()
+                if row is None:
+                    return False
+                account = db.execute(
+                    "SELECT workspace FROM pilot_accounts WHERE email = ?", (row["email"],)
+                ).fetchone()
+                if account is None or account["workspace"] != workspace:
+                    return False
+                if not bind(db, workspace):
+                    raise _Rollback
+                return True
+        except _Rollback:
+            return False
+
+    def enroll_google_atomic(self, email, bind):
+        """First Google enrollment: account, binding and session atomically.
+
+        Enrollment requires an active pilot invitation for the email,
+        exactly like the password flow: the invitation must exist,
+        be unexpired, and is consumed in the same write transaction.
+        Google only proves control of the invited address; it does not
+        replace the invitation. bind(db, workspace) also runs inside
+        the transaction and must return True for the enrollment to
+        commit. The account existence check is repeated inside the
+        transaction, so an account created concurrently aborts the
+        enrollment instead of being silently adopted: adopting an
+        existing account requires the explicit authenticated linking
+        step. The new account gets an unusable random password hash,
+        so password sign-in stays impossible until a reset link sets
+        one.
+        """
+        email = email.strip().lower()
+        if email not in self.allowed_emails:
+            return None
+        if not PASSWORD_WORK.acquire(blocking=False):
+            return None
+        try:
+            password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
+        finally:
+            PASSWORD_WORK.release()
+        try:
+            with self.store.session(write=True) as db:
+                if db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?",
+                              (email,)).fetchone():
+                    return None
+                link = db.execute(
+                    "SELECT digest FROM pilot_links WHERE email = ?"
+                    " AND purpose = 'invite' AND expires > ?",
+                    (email, time()),
+                ).fetchone()
+                if link is None:
+                    return None
+                workspace = f"pilot-{uuid4()}"
+                db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
+                           (email, workspace, password_hash))
+                if not bind(db, workspace):
+                    raise _Rollback
+                db.execute("DELETE FROM pilot_links WHERE digest = ?", (link["digest"],))
+                return self._new_session(db, email)
+        except _Rollback:
+            return None
 
     def workspace(self, token):
         if not TOKEN.fullmatch(token):
