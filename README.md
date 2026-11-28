@@ -72,9 +72,13 @@ Everyone signs in on one page, `/login`: enter an email address to receive a
 one-time sign-in link, or choose **Sign in with Google**. There are no
 passwords and no separate admin login. An address with no account, a Google account that is not
 allowed, and an expired or reused link each show a plain error on the page.
-Google signs into an existing account only after that account links it: sign
-in by email once, then choose **Link Google account** on Activity. A new pilot
-can also enroll with Google against an active invitation. The old
+**Sign in with Google** signs straight into the existing account with the same
+Gmail or Google Workspace address, because Google is authoritative for those
+addresses. The first sign-in attaches that Google account; an account keeps
+one Google identity, so a different Google account claiming the same address
+is refused. For other addresses, sign in by email once and choose **Link
+Google account** on Activity. A new user can also enroll with Google against
+an active invitation. The old
 `AGENTCOLLAB_OWNER_SETUP_*` variables are ignored and can be deleted.
 
 To use a private pilot hostname, attach the domain to the Railway staging

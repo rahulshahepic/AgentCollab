@@ -106,7 +106,7 @@ class GoogleSignInTests(unittest.TestCase):
     def test_complete_returns_claims_target_and_no_link(self):
         state, binding, _ = self.begin()
         claims, target, link_email = self.google.complete(state, "fake-code", binding)
-        self.assertEqual(claims, {"subject": "google-subject-1", "email": EMAILS[0]})
+        self.assertEqual(claims, {"subject": "google-subject-1", "email": EMAILS[0], "authoritative": False})
         self.assertEqual(target, "/")
         self.assertEqual(link_email, "")
 
@@ -170,13 +170,13 @@ class GoogleSignInTests(unittest.TestCase):
         self.assertIsNone(self.google.lookup("sub-1"))
 
 
-def build_app(test, google_configured=True):
+def build_app(test, google_configured=True, pilot_emails=EMAILS):
     origin = "https://pilot.example.test"
     directory = test.enterContext(TemporaryDirectory())
     extra = {}
     if google_configured:
         extra = {"google_client_id": CLIENT_ID, "google_client_secret": "test-secret"}
-    config = staging_config(origin, directory, pilot_emails=EMAILS, **extra)
+    config = staging_config(origin, directory, pilot_emails=pilot_emails, **extra)
     return origin, create_app(config.database, 3000, staging=config), config.database
 
 
@@ -277,6 +277,41 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
             self.assertEqual(second.get("/agents").status_code, 303)
             self.assertIn("First agent", first.get("/agents").text)
+
+    def test_gmail_or_workspace_address_signs_straight_into_an_existing_account(self):
+        origin, app, database = build_app(self, pilot_emails=("someone@gmail.com", EMAILS[0]))
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as admin, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            def client():
+                browser = TestClient(app, base_url=origin, follow_redirects=False)
+                self.addCleanup(browser.close)
+                return browser
+
+            self.assertEqual(sign_in(admin, origin, ADMIN_EMAIL).status_code, 303)
+            for email, extra in (("someone@gmail.com", {}), (EMAILS[0], {"hd": "example.test"})):
+                with self.subTest(email=email):
+                    with patch("agentcollab.rate_limits.time", return_value=time() + 61 * len(extra)):
+                        admin.post("/admin", headers={"Origin": origin}, data={"action": "invite", "email": email})
+                    member = client()
+                    self.assertEqual(accept_invite(member, origin, send.call_args.args[2]).status_code, 303)
+                    workspace = PilotAccounts(Store(database), (email,)).workspace_for_email(email)
+                    fake.overrides = {"sub": f"google-{email}", "email": email, **extra}
+                    guest = client()
+                    callback = run_google_flow(self, guest, fake)
+                    self.assertEqual(callback.headers["location"], "/agents")
+                    self.assertEqual(guest.get("/agents").status_code, 200)
+                    google = GoogleSignIn(Store(database), client_id=CLIENT_ID, client_secret="x",
+                                          redirect_uri=f"{origin}/auth/google/callback")
+                    self.assertEqual(google.lookup(f"google-{email}"), workspace)
+                    # A second Google identity claiming the same address is refused.
+                    fake.overrides = {"sub": f"other-{email}", "email": email, **extra}
+                    intruder = client()
+                    refused = run_google_flow(self, intruder, fake)
+                    self.assertEqual(refused.headers["location"], "/login?error=google_not_allowed")
+                    self.assertIsNone(google.lookup(f"other-{email}"))
 
     def test_existing_account_needs_explicit_linking(self):
         origin, app, _ = build_app(self)
@@ -386,6 +421,7 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(guest.get("/agents").status_code, 303)
 
     def test_admin_links_google_and_keeps_the_admin_role(self):
+        # admin@example.test is not a Gmail or Workspace address, so it links explicitly.
         origin, app, database = build_app(self)
         fake = FakeGoogle()
         fake.overrides = {"sub": "google-owner", "email": ADMIN_EMAIL}

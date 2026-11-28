@@ -307,6 +307,27 @@ class PilotAccounts:
         except _Rollback:
             return False
 
+    def sign_in_google_atomic(self, email, bind):
+        """Sign in to the existing account for an email Google is authoritative for.
+
+        A verified Gmail or Workspace address proves control of the mailbox,
+        which is what an emailed sign-in link proves, so the first Google
+        sign-in attaches the subject to the account. bind(db, workspace)
+        runs in the same write transaction and must return True; it refuses
+        an account that already has a different Google identity.
+        """
+        email = email.strip().lower()
+        if email not in self.allowed_emails:
+            return None
+        try:
+            with self.store.session(write=True) as db:
+                account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+                if account is None or not bind(db, account["workspace"]):
+                    raise _Rollback
+                return self._new_session(db, email)
+        except _Rollback:
+            return None
+
     def enroll_google_atomic(self, email, bind):
         """First Google enrollment: account, binding and session atomically.
 

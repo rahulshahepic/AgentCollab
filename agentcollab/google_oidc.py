@@ -11,9 +11,11 @@ things the libraries do not:
   is stored with the transaction, so a callback presented by a different
   browser cannot mint a session.
 - The validated issuer + subject is the account key. A subject is bound
-  to exactly one internal pilot account. Verified email is used only to
-  match a pilot invite for a first enrollment, or to complete an
-  explicit linking step started by an already signed-in account.
+  to exactly one internal account, and an account has at most one
+  subject. Verified email matches an invitation for a first enrollment,
+  or an existing account with that email when Google is authoritative
+  for the address (gmail.com or a Workspace domain). Otherwise an
+  existing account links Google explicitly while signed in.
 """
 
 from __future__ import annotations
@@ -149,7 +151,13 @@ class GoogleSignIn:
         email = str(claims.get("email") or "").strip().lower()
         if not subject or not email or claims.get("email_verified") not in (True, "true"):
             raise GoogleSignInError("Google sign-in failed")
-        return {"subject": subject, "email": email}, row["target"], row["link_workspace"]
+        # Google is authoritative for an address only on gmail.com or a Workspace
+        # domain (hd claim); only then does the email prove control of the mailbox.
+        domain = email.rpartition("@")[2]
+        authoritative = domain in ("gmail.com", "googlemail.com") or (
+            isinstance(claims.get("hd"), str) and claims["hd"].lower() == domain)
+        return ({"subject": subject, "email": email, "authoritative": authoritative},
+                row["target"], row["link_workspace"])
 
     def lookup(self, subject):
         """The workspace a Google subject is bound to, if any.
@@ -165,12 +173,18 @@ class GoogleSignIn:
         return row["workspace"] if row else None
 
     def bind_in(self, db, subject, email, workspace):
-        """Bind inside the caller's write transaction. Never rebinds."""
+        """Bind inside the caller's write transaction.
+
+        A subject never rebinds, and an account keeps the one Google
+        identity it has: a different subject for the same account fails.
+        """
         row = db.execute(
             "SELECT workspace FROM google_identities WHERE subject = ?", (subject,)
         ).fetchone()
         if row is not None:
             return row["workspace"] == workspace
+        if db.execute("SELECT 1 FROM google_identities WHERE workspace = ?", (workspace,)).fetchone():
+            return False
         db.execute(
             "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, workspace)
         )
