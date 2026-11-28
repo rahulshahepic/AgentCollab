@@ -14,6 +14,10 @@ INVITE_SECONDS = 48 * 60 * 60
 RESET_SECONDS = 30 * 60
 
 
+class _EnrollmentAborted(Exception):
+    """Raised inside an enrollment transaction to roll it back."""
+
+
 class PilotAccounts:
     def __init__(self, store, allowed_emails):
         self.store = store
@@ -110,6 +114,11 @@ class PilotAccounts:
         workspace = account["workspace"]
         AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
         AdminRoles.revoke(db, workspace, role=True)
+        # A Google identity bound to this account dies with the account,
+        # so a later account reusing the address inherits no sign-in.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                      " AND name = 'google_identities'").fetchone():
+            db.execute("DELETE FROM google_identities WHERE workspace = ?", (workspace,))
         db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
         db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
         db.execute("DELETE FROM oauth_grants WHERE agent_id IN (SELECT id FROM agents WHERE workspace = ?)",
@@ -196,42 +205,65 @@ class PilotAccounts:
                 "SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)
             ).fetchone() is not None
 
-    def enroll_google(self, email):
-        """Create the account for a first Google enrollment.
+    def workspace_for_email(self, email):
+        email = email.strip().lower()
+        with self.store.session() as db:
+            row = db.execute(
+                "SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)
+            ).fetchone()
+        return row["workspace"] if row else None
 
-        The caller has validated the Google ID token, and the verified
-        email matching the pilot allowlist is the invite match. The
-        account gets an unusable random password hash, so password
-        sign-in stays impossible until a reset link sets one. Returns
-        False when the address is not allowlisted.
+    def session_for_workspace(self, workspace):
+        """New pilot session for the account that owns a workspace.
+
+        Only for callers that established identity another way (a bound
+        Google subject). Returns None when the account is gone, so a
+        stale binding can never reach a different account.
+        """
+        with self.store.session() as db:
+            row = db.execute(
+                "SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)
+            ).fetchone()
+        if row is None or row["email"] not in self.allowed_emails:
+            return None
+        with self.store.session(write=True) as db:
+            return self._new_session(db, row["email"])
+
+    def enroll_google_atomic(self, email, bind):
+        """First Google enrollment: account, binding and session atomically.
+
+        bind(db, workspace) runs inside the same write transaction and
+        must return True for the enrollment to commit. The account
+        existence check is repeated inside the transaction, so an
+        account created concurrently (for example through the password
+        invite flow) aborts the enrollment instead of being silently
+        adopted: adopting an existing account requires the explicit
+        authenticated linking step. The new account gets an unusable
+        random password hash, so password sign-in stays impossible
+        until a reset link sets one.
         """
         email = email.strip().lower()
         if email not in self.allowed_emails:
-            return False
-        if self.account_exists(email):
-            return True
+            return None
         if not PASSWORD_WORK.acquire(blocking=False):
-            return False
+            return None
         try:
             password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
         finally:
             PASSWORD_WORK.release()
-        with self.store.session(write=True) as db:
-            db.execute("INSERT OR IGNORE INTO pilot_accounts VALUES (?, ?, ?)",
-                       (email, f"pilot-{uuid4()}", password_hash))
-        return self.account_exists(email)
-
-    def create_session(self, email):
-        """New pilot session for an existing account, without a password.
-
-        Only for callers that established identity another way (a bound
-        Google subject). Never enrolls.
-        """
-        email = email.strip().lower()
-        if email not in self.allowed_emails or not self.account_exists(email):
+        try:
+            with self.store.session(write=True) as db:
+                if db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?",
+                              (email,)).fetchone():
+                    return None
+                workspace = f"pilot-{uuid4()}"
+                db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
+                           (email, workspace, password_hash))
+                if not bind(db, workspace):
+                    raise _EnrollmentAborted
+                return self._new_session(db, email)
+        except _EnrollmentAborted:
             return None
-        with self.store.session(write=True) as db:
-            return self._new_session(db, email)
 
     def session_email(self, token):
         if not TOKEN.fullmatch(token or ""):

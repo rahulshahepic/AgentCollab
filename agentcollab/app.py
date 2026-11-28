@@ -490,30 +490,38 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def google_session(claims):
         """Pilot session for a validated Google identity.
 
-        The subject is the account key. A bound subject signs straight
-        into its account. An unbound subject may enroll only when its
-        verified email matches the pilot allowlist and no account exists
-        for that email yet; an existing account is never taken over by
-        email alone and must be linked explicitly while signed in.
+        The subject is the account key, bound to one account's stable
+        workspace. A bound subject signs straight into that account; if
+        the account is gone the stale binding is dropped. An unbound
+        subject may enroll only when its verified email matches the
+        pilot allowlist, and enrollment creates the account, the
+        binding and the session in one transaction: an account that
+        already exists for the email is never adopted by email alone
+        and must be linked explicitly while signed in.
         """
         bound = google.lookup(claims["subject"])
         if bound is not None:
-            return pilot.create_session(bound)
+            token = pilot.session_for_workspace(bound)
+            if token is None:
+                google.unbind(claims["subject"])
+            return token
         email = claims["email"]
-        if email not in pilot.allowed_emails or pilot.account_exists(email):
+        if email not in pilot.allowed_emails:
             return None
-        if not pilot.enroll_google(email):
-            return None
-        if not google.bind(claims["subject"], email, email):
-            return None
-        return pilot.create_session(email)
+        return pilot.enroll_google_atomic(
+            email,
+            lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace),
+        )
 
     def google_link(claims, link_email, session_token):
         """Complete an explicit linking step for a signed-in account."""
         current = pilot.session_email(session_token)
         if current is None or current != link_email:
             return False
-        return google.bind(claims["subject"], claims["email"], link_email)
+        workspace = pilot.workspace_for_email(link_email)
+        if workspace is None:
+            return False
+        return google.bind(claims["subject"], claims["email"], workspace)
 
     async def google_login(request: Request):
         target = return_path(request.query_params.get("next", "/"))

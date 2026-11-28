@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from pathlib import Path
@@ -14,6 +15,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import create_app
 from agentcollab.google_oidc import GoogleSignIn, GoogleSignInError
+from agentcollab.pilot_accounts import PilotAccounts
 from agentcollab.staging import StagingConfig
 from agentcollab.store import Store
 
@@ -158,11 +160,13 @@ class GoogleSignInTests(unittest.TestCase):
             self.google.complete(state, "fake-code", binding)
 
     def test_subject_binding_never_rebinds(self):
-        self.assertTrue(self.google.bind("sub-1", EMAILS[0], EMAILS[0]))
-        self.assertEqual(self.google.lookup("sub-1"), EMAILS[0])
-        self.assertFalse(self.google.bind("sub-1", EMAILS[0], EMAILS[1]))
-        self.assertEqual(self.google.lookup("sub-1"), EMAILS[0])
+        self.assertTrue(self.google.bind("sub-1", EMAILS[0], "pilot-ws-1"))
+        self.assertEqual(self.google.lookup("sub-1"), "pilot-ws-1")
+        self.assertFalse(self.google.bind("sub-1", EMAILS[0], "pilot-ws-2"))
+        self.assertEqual(self.google.lookup("sub-1"), "pilot-ws-1")
         self.assertIsNone(self.google.lookup("sub-2"))
+        self.google.unbind("sub-1")
+        self.assertIsNone(self.google.lookup("sub-1"))
 
 
 def build_app(test, google_configured=True):
@@ -174,7 +178,7 @@ def build_app(test, google_configured=True):
     config = StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", "A" * 43,
                            int(time()) + 600, True, pilot_emails=EMAILS,
                            resend_api_key="test-key", **extra)
-    return origin, create_app(config.database, 3000, staging=config)
+    return origin, create_app(config.database, 3000, staging=config), config.database
 
 
 def google_patches(test, fake):
@@ -193,13 +197,13 @@ def run_google_flow(test, client, fake, next_path="/agents"):
 
 class GoogleWebTests(unittest.TestCase):
     def test_sign_in_pages_hide_google_until_configured(self):
-        origin, app = build_app(self, google_configured=False)
+        origin, app, _ = build_app(self, google_configured=False)
         with TestClient(app, base_url=origin, follow_redirects=False) as client:
             self.assertNotIn("Sign in with Google", client.get("/pilot/login").text)
             self.assertEqual(client.get("/auth/google/login").status_code, 404)
 
     def test_google_round_trip_enrolls_and_signs_in(self):
-        origin, app = build_app(self)
+        origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
@@ -222,7 +226,7 @@ class GoogleWebTests(unittest.TestCase):
             }).status_code, 400)
 
     def test_callback_in_a_different_browser_mints_no_session(self):
-        origin, app = build_app(self)
+        origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
@@ -243,7 +247,7 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(stranger.get("/agents").status_code, 303)
 
     def test_second_subject_cannot_inherit_an_existing_workspace(self):
-        origin, app = build_app(self)
+        origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
@@ -267,7 +271,7 @@ class GoogleWebTests(unittest.TestCase):
             self.assertIn("First agent", first.get("/agents").text)
 
     def test_existing_password_account_needs_explicit_linking(self):
-        origin, app = build_app(self)
+        origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
@@ -301,7 +305,7 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(member.get("/agents").status_code, 200)
 
     def test_google_account_outside_allowlist_is_turned_away(self):
-        origin, app = build_app(self)
+        origin, app, _ = build_app(self)
         fake = FakeGoogle()
         fake.overrides = {"sub": "google-subject-2", "email": "outside@example.test"}
         google_patches(self, fake)
@@ -314,6 +318,76 @@ class GoogleWebTests(unittest.TestCase):
             callback = run_google_flow(self, guest, fake)
             self.assertEqual(callback.headers["location"], "/pilot/login")
             self.assertEqual(guest.get("/agents").status_code, 303)
+
+
+class GoogleAccountLifetimeTests(unittest.TestCase):
+    def test_removal_revokes_binding_and_reused_email_inherits_nothing(self):
+        origin, app, database = build_app(self)
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            def post(client, path, **data):
+                return client.post(path, headers={"Origin": origin}, data=data)
+
+            self.assertEqual(post(owner, "/setup", username="owner",
+                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            guest = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(guest.close)
+            # First enrollment binds google-subject-1 to a fresh workspace.
+            self.assertEqual(run_google_flow(self, guest, fake).headers["location"], "/agents")
+            self.assertEqual(post(guest, "/agents", name="Original agent", provider="").status_code, 303)
+            # The fixture account is removed, then the same address is
+            # re-enrolled through the password invite flow: a new account
+            # with a new workspace.
+            store = Store(database)
+            pilot = PilotAccounts(store, EMAILS)
+            with store.session(write=True) as db:
+                self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
+            self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
+            _, _, invite = send.call_args.args
+            member = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(post(member, "/pilot/invite", code=invite,
+                                  password="member-password-12").status_code, 303)
+            # The old Google subject must not sign into the replacement
+            # account, and its binding is gone.
+            callback = run_google_flow(self, guest, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(guest.get("/agents").status_code, 303)
+            google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
+                                  redirect_uri=f"{origin}/auth/google/callback")
+            self.assertIsNone(google.lookup("google-subject-1"))
+
+    def test_concurrent_enrollment_binds_exactly_one_subject(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "app.sqlite3")
+        pilot = PilotAccounts(store, EMAILS)
+        google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
+                              redirect_uri="https://pilot.example.test/auth/google/callback")
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def attempt(subject):
+            barrier.wait(timeout=10)
+            results[subject] = pilot.enroll_google_atomic(
+                EMAILS[0],
+                lambda db, workspace: google.bind_in(db, subject, EMAILS[0], workspace),
+            )
+
+        threads = [threading.Thread(target=attempt, args=(subject,))
+                   for subject in ("subject-a", "subject-b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        tokens = [token for token in results.values() if token]
+        self.assertEqual(len(tokens), 1)
+        bound = [subject for subject in results if google.lookup(subject)]
+        self.assertEqual(len(bound), 1)
+        winner = bound[0]
+        self.assertEqual(pilot.workspace_for_email(EMAILS[0]), google.lookup(winner))
 
 
 class GoogleConfigTests(unittest.TestCase):

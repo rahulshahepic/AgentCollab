@@ -54,7 +54,7 @@ class GoogleSignIn:
             """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS google_identities (
-                    subject TEXT PRIMARY KEY, email TEXT NOT NULL, pilot_email TEXT NOT NULL
+                    subject TEXT PRIMARY KEY, email TEXT NOT NULL, workspace TEXT NOT NULL
                 )
             """)
 
@@ -146,22 +146,35 @@ class GoogleSignIn:
         return {"subject": subject, "email": email}, row["target"], row["link_email"]
 
     def lookup(self, subject):
-        """The pilot account a Google subject is bound to, if any."""
+        """The workspace a Google subject is bound to, if any.
+
+        The binding names the internal account by its stable workspace,
+        never by email: an address can be reused by a later account, and
+        that account must not inherit this subject's sign-in.
+        """
         with self.store.session() as db:
             row = db.execute(
-                "SELECT pilot_email FROM google_identities WHERE subject = ?", (subject,)
+                "SELECT workspace FROM google_identities WHERE subject = ?", (subject,)
             ).fetchone()
-        return row["pilot_email"] if row else None
+        return row["workspace"] if row else None
 
-    def bind(self, subject, email, pilot_email):
-        """Bind a subject to a pilot account. A subject never rebinds."""
-        with self.store.session(write=True) as db:
-            row = db.execute(
-                "SELECT pilot_email FROM google_identities WHERE subject = ?", (subject,)
-            ).fetchone()
-            if row is not None:
-                return row["pilot_email"] == pilot_email
-            db.execute(
-                "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, pilot_email)
-            )
+    def bind_in(self, db, subject, email, workspace):
+        """Bind inside the caller's write transaction. Never rebinds."""
+        row = db.execute(
+            "SELECT workspace FROM google_identities WHERE subject = ?", (subject,)
+        ).fetchone()
+        if row is not None:
+            return row["workspace"] == workspace
+        db.execute(
+            "INSERT INTO google_identities VALUES (?, ?, ?)", (subject, email, workspace)
+        )
         return True
+
+    def bind(self, subject, email, workspace):
+        """Bind a subject to an account workspace. A subject never rebinds."""
+        with self.store.session(write=True) as db:
+            return self.bind_in(db, subject, email, workspace)
+
+    def unbind(self, subject):
+        with self.store.session(write=True) as db:
+            db.execute("DELETE FROM google_identities WHERE subject = ?", (subject,))
