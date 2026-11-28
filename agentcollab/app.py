@@ -1,7 +1,7 @@
 """Web interface and MCP transport for local preview and private staging."""
 
 from asyncio import TaskGroup
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from html import escape
 from logging import getLogger
 from pathlib import Path
@@ -28,6 +28,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
+from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .events import InboxEvents
 from .oauth import SCOPE, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
@@ -261,6 +262,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
+    operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
+    admin_server = create_admin_mcp(staging, operations) if operations and staging.admin_token_hash else None
+    admin_app = admin_server.streamable_http_app() if admin_server else None
     oauth = StagingOAuth(store, f"{staging.origin}/mcp", pilot=pilot) if staging else None
     events = (
         InboxEvents(store, oauth, staging.event_key, discovery_only=staging.event_discovery_only)
@@ -275,7 +279,11 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     @asynccontextmanager
     async def lifespan(app):
-        async with server.session_manager.run(), TaskGroup() as tasks:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(server.session_manager.run())
+            if admin_server:
+                await stack.enter_async_context(admin_server.session_manager.run())
+            tasks = await stack.enter_async_context(TaskGroup())
             worker = tasks.create_task(events.run()) if events and not events.discovery_only else None
             try:
                 yield
@@ -286,7 +294,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def activity(request: Request):
         current = workspace(request)
         return activity_page(store, current, can_sign_out=accounts is not None,
-                             can_invite=pilot is not None and current == STAGING_WORKSPACE)
+                             can_invite=pilot is not None and admin_server is None and current == STAGING_WORKSPACE)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -416,7 +424,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 ):
                     issue = pilot.issue_invite if invite else pilot.issue_reset
                     try:
-                        await run_in_threadpool(issue, email, mail.send_link)
+                        await run_in_threadpool(issue, email, operations.deliver)
                     except MailUnavailable:
                         LOGGER.warning("Pilot account email delivery failed")
                         if invite:
@@ -532,7 +540,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)]
     hosted_routes = []
     if staging:
-        middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts, pilot=pilot))
+        admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()
+        middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts,
+                                     pilot=pilot, admin_paths=admin_paths))
         hosted_routes.extend([
             Route("/agents/{agent_id}/credential", credential, methods=["POST"]),
             Route("/oauth/consent", oauth_consent, methods=["GET", "POST"]),
@@ -546,9 +556,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             Route("/logout", account_logout, methods=["POST"]),
         ])
     if pilot:
-        hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in (
-            "/pilot/invitations", "/pilot/invite", "/pilot/reset/request", "/pilot/reset", "/pilot/login",
-        ))
+        pilot_paths = ["/pilot/invite", "/pilot/reset/request", "/pilot/reset", "/pilot/login"]
+        if not admin_server:
+            pilot_paths.append("/pilot/invitations")
+        hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in pilot_paths)
+    if admin_app:
+        hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(
         routes=[Route("/", activity), Route("/agents", agents, methods=["GET", "POST"]),
                 Route("/agents/{agent_id}/rename", rename, methods=["POST"]),
