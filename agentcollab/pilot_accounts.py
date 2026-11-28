@@ -180,11 +180,43 @@ class PilotAccounts:
             if not db.execute("SELECT 1 FROM pilot_accounts WHERE email = ? AND password_hash = ?",
                               (email, password_hash)).fetchone():
                 return None
-            token = token_urlsafe(32)
-            now = time()
-            db.execute("DELETE FROM pilot_sessions WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO pilot_sessions VALUES (?, ?, ?)", (digest(token), email, now + SESSION_SECONDS))
+            return self._new_session(db, email)
+
+    def _new_session(self, db, email):
+        token = token_urlsafe(32)
+        now = time()
+        db.execute("DELETE FROM pilot_sessions WHERE expires <= ?", (now,))
+        db.execute("INSERT INTO pilot_sessions VALUES (?, ?, ?)", (digest(token), email, now + SESSION_SECONDS))
         return token
+
+    def authenticate_google(self, email):
+        """Session for a Google-verified pilot email, enrolling on first use.
+
+        The caller has already validated the Google ID token and bound its
+        subject to this email. Enrollment by verified email is the pilot
+        invite match, so an allowlisted address gets its account on first
+        sign-in with an unusable random password hash. Password sign-in for
+        such an account stays impossible until a reset link sets one.
+        """
+        email = email.strip().lower()
+        if email not in self.allowed_emails:
+            return None
+        with self.store.session() as db:
+            exists = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+        if not exists:
+            if not PASSWORD_WORK.acquire(blocking=False):
+                return None
+            try:
+                password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
+            finally:
+                PASSWORD_WORK.release()
+            with self.store.session(write=True) as db:
+                db.execute("INSERT OR IGNORE INTO pilot_accounts VALUES (?, ?, ?)",
+                           (email, f"pilot-{uuid4()}", password_hash))
+        with self.store.session(write=True) as db:
+            if not db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone():
+                return None
+            return self._new_session(db, email)
 
     def workspace(self, token):
         if not TOKEN.fullmatch(token):

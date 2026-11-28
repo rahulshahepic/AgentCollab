@@ -32,6 +32,7 @@ from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, re
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .events import InboxEvents
+from .google_oidc import GoogleSignIn, GoogleSignInError
 from .oauth import SCOPE, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
 from .pilot_mail import MailUnavailable, ResendPilotMail
@@ -262,6 +263,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     if staging and (staging.local_accounts or staging.owner_setup_code):
         accounts = OwnerAccounts(store, staging.owner_setup_code, staging.owner_setup_expires)
     pilot = PilotAccounts(store, staging.pilot_emails) if accounts and staging.pilot_emails else None
+    google = (GoogleSignIn(store, staging.google_client_id, staging.google_client_secret,
+                           f"{staging.origin}/auth/google/callback")
+              if staging and staging.google_sign_in and pilot else None)
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
@@ -389,6 +393,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         hint = '<p id="password-hint">Use at least 12 characters.</p>' if setup else ""
         pilot_login = (f'<p><a href="/pilot/login?{escape(urlencode({"next": target}))}">Pilot sign-in</a></p>'
                        if pilot else "")
+        if google:
+            pilot_login += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
+                            "Sign in with Google</a></p>")
         return page(heading, f"""
 {error}<form class="owner-login" method="post" action="{request.url.path}">
 <input type="hidden" name="next" value="{escape(target)}">
@@ -467,9 +474,47 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             secret = (f'<label for="password">Password</label><input id="password" name="password" '
                       f'type="password" maxlength="128" autocomplete="{mode}" required>')
         recover = '<p><a href="/pilot/reset/request">Forgot your password?</a></p>' if login else ""
+        if login and google:
+            recover += (f'<p><a href="/auth/google/login?{escape(urlencode({"next": target}))}">'
+                        "Sign in with Google</a></p>")
         return page(heading, f'{error}<form class="owner-login" method="post" action="{path}">'
                     f'<input type="hidden" name="next" value="{escape(target)}">{identity}{secret}'
                     f'<button type="submit">{heading}</button></form>{recover}', status=400 if error else 200)
+
+    def google_session(claims):
+        email = google.resolve_email(claims["subject"], claims["email"])
+        return pilot.authenticate_google(email) if email else None
+
+    async def google_login(request: Request):
+        target = return_path(request.query_params.get("next", "/"))
+        url = await run_in_threadpool(google.begin, target)
+        return RedirectResponse(url, status_code=303, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        })
+
+    async def google_callback(request: Request):
+        failure = RedirectResponse("/pilot/login", status_code=303,
+                                   headers={"Cache-Control": "no-store"})
+        peer = staging.browser_peer(request)
+        if await run_in_threadpool(limits.consume, "/auth/google/callback", peer,
+                                   ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL):
+            return failure
+        code = request.query_params.get("code", "")
+        state = request.query_params.get("state", "")
+        if "error" in request.query_params or not code or not state:
+            return failure
+        try:
+            claims, target = await run_in_threadpool(google.complete, state, code)
+        except GoogleSignInError:
+            return failure
+        token = await run_in_threadpool(google_session, claims)
+        if token is None:
+            return failure
+        response = RedirectResponse(return_path(target), status_code=303,
+                                    headers={"Cache-Control": "no-store"})
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
+                            httponly=True, samesite="lax")
+        return response
 
     async def account_logout(request: Request):
         if request.headers.get("origin") != staging.origin:
@@ -613,6 +658,11 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if not admin_server:
             pilot_paths.append("/pilot/invitations")
         hosted_routes.extend(Route(path, pilot_page, methods=["GET", "POST"]) for path in pilot_paths)
+    if google:
+        hosted_routes.extend([
+            Route("/auth/google/login", google_login, methods=["GET"]),
+            Route("/auth/google/callback", google_callback, methods=["GET"]),
+        ])
     if admin_app:
         hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(
