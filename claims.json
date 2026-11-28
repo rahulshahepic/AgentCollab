@@ -46,7 +46,7 @@
       "batch": "issue-36-admin-oauth",
       "mode": "manual",
       "branch": "codex/admin-oauth-user-roles",
-      "pr": null,
+      "pr": 49,
       "expires_at": null
     }
   }
