@@ -58,7 +58,7 @@
       "batch": "issue-51-google-sign-in",
       "mode": "manual",
       "branch": "claude/google-sign-in",
-      "pr": null,
+      "pr": 52,
       "expires_at": null
     }
   }
