@@ -307,6 +307,25 @@ class PilotAccounts:
         except _Rollback:
             return False
 
+    def session_for_email(self, email, bind=None):
+        """New session for the account with this address, for callers that proved
+        control of the mailbox another way (an authoritative Google address).
+
+        bind(db, workspace), when given, runs in the same write transaction and
+        must return True, so a binding and the session commit together.
+        """
+        email = email.strip().lower()
+        if email not in self.allowed_emails:
+            return None
+        try:
+            with self.store.session(write=True) as db:
+                account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+                if account is None or (bind is not None and not bind(db, account["workspace"])):
+                    raise _Rollback
+                return self._new_session(db, email)
+        except _Rollback:
+            return None
+
     def enroll_google_atomic(self, email, bind):
         """First Google enrollment: account, binding and session atomically.
 

@@ -578,9 +578,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         whatever its role; if the account is gone the stale binding is
         dropped. An unbound subject may enroll only with an active
         invitation for its verified email, and enrollment creates the
-        account, the binding and the session in one transaction. An
-        account that already exists for the email is never adopted by
-        email alone and must be linked explicitly while signed in.
+        account, the binding and the session in one transaction.
+        For an existing account: a Gmail address signs in by email (Gmail
+        never reassigns addresses); a Workspace address binds its subject
+        on first sign-in and refuses a different subject afterwards, since
+        a domain can reassign an address; any other address must link
+        Google explicitly while signed in.
         """
         bound = google.lookup(claims["subject"])
         if bound is not None:
@@ -592,12 +595,17 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         email = claims["email"]
         if email not in pilot.allowed_emails:
             return None, "google_not_allowed"
+        bind = lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace)  # noqa: E731
         if pilot.account_exists(email):
-            return None, "google_not_linked"
-        token = pilot.enroll_google_atomic(
-            email,
-            lambda db, workspace: google.bind_in(db, claims["subject"], email, workspace),
-        )
+            if claims["authority"] == "gmail":
+                token = pilot.session_for_email(email)
+            elif claims["authority"] == "workspace":
+                token = pilot.session_for_email(email, lambda db, workspace: google.bind_in(
+                    db, claims["subject"], email, workspace, exclusive=True))
+            else:
+                return None, "google_not_linked"
+            return (token, None) if token else (None, "google_not_allowed")
+        token = pilot.enroll_google_atomic(email, bind)
         return (token, None) if token else (None, "google_not_allowed")
 
     def google_link(claims, link_workspace, session_token):
@@ -606,11 +614,14 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         The pending transaction recorded the initiating account's
         workspace; the callback re-validates the browser's pilot
         session against that exact workspace in the same transaction
-        that writes the binding.
+        that writes the binding. Linking is exclusive: an account that
+        already has a Google identity never gains a second one this way,
+        matching the Workspace sign-in rule.
         """
         return pilot.link_google_atomic(
             session_token, link_workspace,
-            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace),
+            lambda db, workspace: google.bind_in(db, claims["subject"], claims["email"], workspace,
+                                                 exclusive=True),
         )
 
     async def google_login(request: Request):
