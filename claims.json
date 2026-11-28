@@ -45,6 +45,38 @@
         "checkpoint": "https://github.com/rahulshahepic/AgentCollab/issues/36#issuecomment-7243955171"
       }
     },
+    "38": {
+      "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
+      "batch": "staging-pr-54",
+      "mode": "automated",
+      "branch": "claude/sharp-ritchie-xs7spd",
+      "pr": 54,
+      "expires_at": "2026-11-28T23:22:05.000Z"
+    },
+    "39": {
+      "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
+      "batch": "staging-pr-54",
+      "mode": "automated",
+      "branch": "claude/sharp-ritchie-xs7spd",
+      "pr": 54,
+      "expires_at": "2026-11-28T23:22:05.000Z"
+    },
+    "40": {
+      "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
+      "batch": "staging-pr-54",
+      "mode": "automated",
+      "branch": "claude/sharp-ritchie-xs7spd",
+      "pr": 54,
+      "expires_at": "2026-11-28T23:22:05.000Z"
+    },
+    "42": {
+      "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
+      "batch": "staging-pr-54",
+      "mode": "automated",
+      "branch": "claude/sharp-ritchie-xs7spd",
+      "pr": 54,
+      "expires_at": "2026-11-28T23:22:05.000Z"
+    },
     "51": {
       "owner": "colombo-muse-google-sign-in-20261128",
       "batch": "issue-51-google-sign-in",
@@ -52,6 +84,14 @@
       "branch": "claude/google-sign-in",
       "pr": 52,
       "expires_at": null
+    },
+    "53": {
+      "owner": "staging-worker-9b6c0286-eb81-11f1-8445-2d0adb6ab96d",
+      "batch": "staging-pr-54",
+      "mode": "automated",
+      "branch": "claude/sharp-ritchie-xs7spd",
+      "pr": 54,
+      "expires_at": "2026-11-28T23:22:05.000Z"
     }
   }
 }
