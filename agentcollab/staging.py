@@ -40,6 +40,8 @@ class StagingConfig:
     event_key: str = field(default="", repr=False)
     event_discovery_only: bool = False
     account_proxy_token_hash: str = field(default="", repr=False)
+    pilot_emails: tuple[str, ...] = ()
+    resend_api_key: str = field(default="", repr=False)
 
     @property
     def host(self):
@@ -101,9 +103,16 @@ class StagingConfig:
         account_proxy_token_hash = env.get("AGENTCOLLAB_ACCOUNT_PROXY_TOKEN_SHA256", "")
         if account_proxy_token_hash and not re.fullmatch(r"[a-f0-9]{64}", account_proxy_token_hash):
             raise ValueError("Configure the SHA-256 digest of the generated account proxy token.")
+        pilot_emails = tuple(dict.fromkeys(email.strip().lower() for email in
+            env.get("AGENTCOLLAB_PILOT_EMAILS", "").split(",") if email.strip()))
+        resend_api_key = env.get("AGENTCOLLAB_PILOT_RESEND_KEY", "")
+        if pilot_emails and (not local_accounts or not resend_api_key or len(pilot_emails) > 3
+                             or any(not re.fullmatch(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}", email)
+                                    for email in pilot_emails)):
+            raise ValueError("Configure local accounts, a pilot sending key, and up to three valid pilot emails.")
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
-                   account_proxy_token_hash)
+                   account_proxy_token_hash, pilot_emails=pilot_emails, resend_api_key=resend_api_key)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
@@ -120,10 +129,11 @@ class StagingConfig:
 class StagingBoundary:
     """Require owner auth on web routes and leave MCP auth to the MCP SDK."""
 
-    def __init__(self, app, config, accounts):
+    def __init__(self, app, config, accounts, pilot=None):
         self.app = app
         self.config = config
         self.accounts = accounts
+        self.pilot = pilot
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -136,14 +146,23 @@ class StagingBoundary:
         elif path == "/token" and scope["method"] == "POST":
             await self.exchange(scope, headers, receive, send)
             return
-        elif path in PUBLIC_PATHS or (self.accounts and path in {"/login", "/setup", "/static/app.css"}):
+        elif (path in PUBLIC_PATHS or (self.accounts and path in {"/login", "/setup", "/static/app.css"})
+              or (self.pilot and path in {"/pilot/invite", "/pilot/reset", "/pilot/reset/request", "/pilot/login"})):
             await self.app(scope, receive, send)
             return
         elif self.accounts:
             request = Request(scope)
-            if await run_in_threadpool(self.accounts.valid, request.cookies.get(SESSION_COOKIE, "")):
+            token = request.cookies.get(SESSION_COOKIE, "")
+            if await run_in_threadpool(self.accounts.valid, token):
+                request.state.workspace = STAGING_WORKSPACE
                 await self.app(scope, receive, send)
                 return
+            if self.pilot and path != "/pilot/invitations":
+                workspace = await run_in_threadpool(self.pilot.workspace, token)
+                if workspace:
+                    request.state.workspace = workspace
+                    await self.app(scope, receive, send)
+                    return
             if scope["method"] in {"GET", "HEAD"}:
                 destination = return_path(request.url.path + ("?" + request.url.query if request.url.query else ""))
                 response = RedirectResponse("/login?" + urlencode({"next": destination}), status_code=303,

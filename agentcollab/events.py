@@ -215,7 +215,7 @@ class InboxEvents:
         with self.store.session(write=True) as db:
             db.execute("DELETE FROM event_subscriptions WHERE expires <= ?", (now,))
             job = db.execute("""
-                SELECT j.*, s.url, s.secret, m.created FROM event_outbox j
+                SELECT j.*, s.url, s.secret, m.created, m.workspace FROM event_outbox j
                 JOIN event_subscriptions s ON s.id = j.subscription_id
                 JOIN oauth_grants g ON g.client_id = s.client_id AND g.agent_id = s.agent_id
                 JOIN messages m ON m.id = j.message_id
@@ -226,6 +226,9 @@ class InboxEvents:
             if job is None:
                 return False
             key = (job["subscription_id"], job["message_id"])
+            if not self.oauth.permits_workspace(db, job["workspace"]):
+                db.execute("DELETE FROM event_outbox WHERE subscription_id = ? AND message_id = ?", key)
+                return True
             # Leave a lease so a restart or concurrent worker can retry the same event ID.
             db.execute("UPDATE event_outbox SET next_attempt = ? WHERE subscription_id = ? AND message_id = ?",
                        (now + 60, *key))

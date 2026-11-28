@@ -53,9 +53,10 @@ class PendingConsent(BaseModel):
 
 
 class StagingOAuth:
-    def __init__(self, store, resource):
+    def __init__(self, store, resource, pilot=None):
         self.store = store
         self.resource = resource
+        self.pilot = pilot
         with store.session(write=True) as db:
             db.execute("INSERT OR IGNORE INTO oauth_issuer (id, signing_key) VALUES (1, ?)", (token_bytes(32),))
             self.signing_key = db.execute("SELECT signing_key FROM oauth_issuer WHERE id = 1").fetchone()[0]
@@ -148,7 +149,10 @@ class StagingOAuth:
         with self.store.session() as db:
             return [agent for agent in agents if self.compatible_agent(db, agent, provider)]
 
-    def consent(self, handle, agent_id, approved, name=""):
+    def permits_workspace(self, db, workspace):
+        return workspace == STAGING_WORKSPACE or (self.pilot is not None and self.pilot.permits_workspace(db, workspace))
+
+    def consent(self, handle, agent_id, approved, name="", *, workspace=STAGING_WORKSPACE):
         digest = self.store.hash_token(handle)
         with self.store.session(write=True) as db:
             row = self.unexpired(db, "oauth_requests", digest)
@@ -161,18 +165,20 @@ class StagingOAuth:
             db.execute("DELETE FROM oauth_requests WHERE digest = ?", (digest,))
             if not approved:
                 return construct_redirect_uri(str(params.redirect_uri), state=params.state, error="access_denied")
+            if not self.permits_workspace(db, workspace):
+                raise StoreError("This workspace is unavailable.")
             provider = redirect_provider(str(params.redirect_uri))
             if provider is None:
                 raise StoreError("This OAuth callback is unavailable.")
             if agent_id and name.strip():
                 raise StoreError("Choose an existing agent or name a new one.")
             if agent_id:
-                agent = self.store.active_agent(db, STAGING_WORKSPACE, agent_id)
+                agent = self.store.active_agent(db, workspace, agent_id)
                 if not self.compatible_agent(db, agent, provider):
                     raise StoreError("Choose an agent for this provider.")
                 db.execute("UPDATE agents SET provider = ? WHERE id = ?", (provider, agent_id))
             else:
-                agent_id = self.store.insert_agent(db, STAGING_WORKSPACE, name, provider)
+                agent_id = self.store.insert_agent(db, workspace, name, provider)
             code = token_urlsafe(32)
             now = time()
             record = AuthorizationCode(
@@ -204,7 +210,10 @@ class StagingOAuth:
                 with self.store.session(write=True) as db:
                     if not self.unexpired(db, "oauth_codes", digest):
                         raise StoreError("Authorization code is no longer valid.")
-                    agent = self.store.active_agent(db, STAGING_WORKSPACE, authorization_code.subject)
+                    agent = db.execute("SELECT * FROM agents WHERE id = ? AND disconnected = 0",
+                                       (authorization_code.subject,)).fetchone()
+                    if agent is None or not self.permits_workspace(db, agent["workspace"]):
+                        raise StoreError("Agent is no longer available.")
                     provider = redirect_provider(str(authorization_code.redirect_uri))
                     if provider is None or not self.compatible_agent(db, agent, provider):
                         raise StoreError("Agent is no longer available for this provider.")
@@ -218,6 +227,11 @@ class StagingOAuth:
         return await run_in_threadpool(exchange)
 
     def issue(self, db, client_id, agent_id, now, grant_expires):
+        previous = db.execute("""SELECT a.workspace FROM oauth_grants g JOIN agents a ON a.id = g.agent_id
+                                WHERE g.client_id = ?""", (client_id,)).fetchone()
+        current = db.execute("SELECT workspace FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        if previous and previous["workspace"] != current["workspace"]:
+            raise TokenError("invalid_grant", "Reconnect with a separate provider registration for this workspace.")
         db.execute("DELETE FROM event_subscriptions WHERE client_id = ? AND agent_id != ?", (client_id, agent_id))
         access = token_urlsafe(32)
         refresh = token_urlsafe(32)
@@ -236,10 +250,10 @@ class StagingOAuth:
         column = "refresh_digest" if refresh else "access_digest"
         expiry = "grant_expires" if refresh else "access_expires"
         row = db.execute(f"""
-            SELECT g.* FROM oauth_grants g JOIN agents a ON a.id = g.agent_id
-            WHERE g.{column} = ? AND g.{expiry} > ? AND a.workspace = ? AND a.disconnected = 0
-        """, (digest, time(), STAGING_WORKSPACE)).fetchone()
-        if row and self.registered_client(row["client_id"]) is not None:
+            SELECT g.*, a.workspace FROM oauth_grants g JOIN agents a ON a.id = g.agent_id
+            WHERE g.{column} = ? AND g.{expiry} > ? AND a.disconnected = 0
+        """, (digest, time())).fetchone()
+        if row and self.permits_workspace(db, row["workspace"]) and self.registered_client(row["client_id"]) is not None:
             return row
         return None
 
@@ -249,14 +263,16 @@ class StagingOAuth:
                 row = self.grant(db, self.store.hash_token(token))
             if row:
                 return AccessToken(
-                    token=token, client_id=row["client_id"], subject=STAGING_WORKSPACE, resource=self.resource,
+                    token=token, client_id=row["client_id"], subject=row["workspace"], resource=self.resource,
                     scopes=[SCOPE], expires_at=row["access_expires"], claims={"agent_id": row["agent_id"]},
                 )
             # The private pilot still accepts its separate agent-scoped smoke test credentials.
             identity = self.store.identity(token)
-            if identity is not None and identity[1] == STAGING_WORKSPACE:
-                return AccessToken(token=token, client_id=identity[0], subject=STAGING_WORKSPACE,
-                                   resource=self.resource, scopes=[SCOPE])
+            if identity is not None:
+                with self.store.session() as db:
+                    if self.permits_workspace(db, identity[1]):
+                        return AccessToken(token=token, client_id=identity[0], subject=identity[1],
+                                           resource=self.resource, scopes=[SCOPE])
             return None
         return await run_in_threadpool(read)
 
@@ -266,7 +282,7 @@ class StagingOAuth:
                 row = self.grant(db, self.store.hash_token(refresh_token), refresh=True)
             if row and row["client_id"] == client.client_id:
                 return AgentRefresh(
-                    token=refresh_token, client_id=row["client_id"], subject=STAGING_WORKSPACE,
+                    token=refresh_token, client_id=row["client_id"], subject=row["workspace"],
                     resource=self.resource, scopes=[SCOPE], expires_at=row["grant_expires"], agent_id=row["agent_id"],
                 )
             return None
