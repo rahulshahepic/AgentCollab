@@ -81,8 +81,10 @@ request a reset. Email the one-time code separately from the page URL so
 opening a link does not consume or log the code. Keep this configuration
 unset on shared staging until fixture acceptance passes.
 
-For the disposable staging fixture, provision a separate operator credential
-with `secrets.token_urlsafe(32)` and set its SHA-256 digest in
+For the disposable staging fixture, explicitly designate synthetic recipients
+in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
+allowlist. Provision a separate operator credential with
+`secrets.token_urlsafe(32)` and set its SHA-256 digest in
 `AGENTCOLLAB_ADMIN_TOKEN_SHA256`. Configure that token as a Bearer credential
 in a Streamable HTTP MCP client pointed at `<staging origin>/admin-mcp`.
 The normal messaging endpoint uses its existing credentials. With the admin
