@@ -104,6 +104,10 @@ class AdminOAuthTests(unittest.TestCase):
             self.assertEqual(rpc(owner, owner_token, path="/mcp").status_code, 401)
             result = rpc(owner, owner_token, "set_admin_role", login=email, enabled=True).json()
             self.assertTrue(result["result"]["structuredContent"]["admin"])
+            configured = rpc(owner, owner_token, "set_admin_role", login=ADMIN_EMAIL, enabled=False).json()
+            self.assertTrue(configured["result"]["isError"])
+            self.assertIn("AGENTCOLLAB_ADMIN_EMAIL", configured["result"]["content"][0]["text"])
+            self.assertTrue(AdminRoles(store, [email, ADMIN_EMAIL]).allows(STAGING_WORKSPACE))
             pilot_code = approve(pilot, pilot_request)
             pilot_grant = exchange(pilot, pilot_id, pilot_code).json()
             pilot_token = pilot_grant["access_token"]

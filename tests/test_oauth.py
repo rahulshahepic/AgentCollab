@@ -444,17 +444,21 @@ class StagingOAuthTests(unittest.TestCase):
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
         rotated = refreshed.json()
         self.assertEqual(self.rpc(tokens["access_token"]).status_code, 401)
-        # A host that lost the refresh response retries with the spent token
-        # inside the grace window and stays connected (#38).
+        # A host that lost the refresh response, or raced two refreshes,
+        # retries with the spent token inside the grace window and gets the
+        # same pair back; the first response keeps working (#38).
         retried = self.refresh(client_id, tokens["refresh_token"])
         self.assertEqual(retried.status_code, 200, retried.text)
-        rotated = retried.json()
+        self.assertEqual((retried.json()["access_token"], retried.json()["refresh_token"]),
+                         (rotated["access_token"], rotated["refresh_token"]))
         self.assertEqual(self.result(self.rpc(rotated["access_token"]))["identity"]["id"], self.agent)
-        # The retry does not extend the window, and later reuse is refused.
+        # Outside the window the spent token is refused.
         with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
             self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
         newest = self.refresh(client_id, rotated["refresh_token"])
         self.assertEqual(newest.status_code, 200, newest.text)
+        # Once the pair has rotated again, the older token is stale even inside the window.
+        self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
         with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
             self.assertEqual(self.refresh(client_id, rotated["refresh_token"]).status_code, 400)
         rotated = newest.json()

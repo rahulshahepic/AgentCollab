@@ -293,7 +293,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot and staging.resend_api_key else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if mail else None
-    roles = AdminRoles(store, pilot.allowed_emails) if pilot else None
+    roles = AdminRoles(store, pilot.allowed_emails, staging.admin_email) if pilot else None
     admin_oauth = None
     admin_auth_routes = []
     admin_auth_paths = ()
@@ -452,7 +452,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if await run_in_threadpool(limits.consume, "/login/email", digest(email), 1, 6):
             return sign_in_form(target, "throttled", email)
         try:
-            await run_in_threadpool(pilot.issue_sign_in, email, operations.deliver)
+            await run_in_threadpool(pilot.issue_sign_in, email, operations.deliver, target)
         except MailUnavailable:
             LOGGER.warning("Sign-in email delivery failed")
             return sign_in_form(target, "mail_unavailable", email)
@@ -469,10 +469,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         if refused:
             return refused
         target = return_path(fields.get("next", ["/"])[0])
-        token = await run_in_threadpool(pilot.redeem, fields.get("code", [""])[0].strip(), "signin")
-        if token is None:
+        redeemed = await run_in_threadpool(pilot.redeem_with_target, fields.get("code", [""])[0].strip(), "signin")
+        if redeemed is None:
             return code_form("Sign in", "/login/code", target, intro, "link_invalid")
-        return signed_in(target, token)
+        # The destination validated at the email step travels with the code,
+        # so a link opened from the email resumes a pending authorization.
+        token, stored_target = redeemed
+        return signed_in(stored_target, token)
 
     async def accept_invite(request: Request):
         intro = "Paste the code from your invitation email to create your account."

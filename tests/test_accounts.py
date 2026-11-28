@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import json
+import re
 import unittest
 from dataclasses import replace
 from tempfile import TemporaryDirectory
@@ -10,10 +12,14 @@ from starlette.testclient import TestClient
 
 from agentcollab.accounts import SESSION_COOKIE, return_path
 from agentcollab.app import create_app
+from agentcollab.pilot_mail import ResendPilotMail
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
 from tests.support import ADMIN_EMAIL, emailed_code, sign_in, staging_config
 
+
+# The tests patch send_link; keep the real one to render an actual email.
+REAL_SEND_LINK = ResendPilotMail.send_link
 
 class SingleSignInTests(unittest.TestCase):
     def setUp(self):
@@ -157,7 +163,20 @@ class SingleSignInTests(unittest.TestCase):
         target = parse_qs(urlsplit(auth.headers["location"]).query)["next"][0]
         self.assertEqual(urlsplit(target).path, "/authorize")
         self.assertIn("state=synthetic-state", target)
-        signed_in = sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send, target=target)
+        # The email step happens on the sign-in form; the person then opens the
+        # emailed link, which carries no destination of its own.
+        step = self.client.post("/login", headers=self.headers, data={"email": ADMIN_EMAIL, "next": target})
+        self.assertIn("We emailed", step.text)
+        code = emailed_code(self.send, ADMIN_EMAIL, "signin")
+        with patch("agentcollab.pilot_mail.HTTPSConnection") as https:
+            https.return_value.getresponse.return_value.status = 200
+            REAL_SEND_LINK(ResendPilotMail("synthetic-key", "AgentCollab <a@example.test>", self.origin),
+                           ADMIN_EMAIL, "signin", code)
+            text = json.loads(https.return_value.request.call_args.kwargs["body"])["text"]
+        link = urlsplit(re.search(r"https://\S+#code=\S+", text)[0])
+        self.assertEqual(link.fragment, f"code={code}")
+        self.assertEqual(self.client.get(link.path).status_code, 200)
+        signed_in = self.client.post(link.path, headers=self.headers, data={"code": code})
         self.assertEqual(signed_in.headers["location"], target)
         consent_uri = self.client.get(target).headers["location"]
         self.assertTrue(consent_uri.startswith("/oauth/consent?"))

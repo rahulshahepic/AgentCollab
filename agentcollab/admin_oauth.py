@@ -19,9 +19,11 @@ CONSENT_PATH = "/oauth/admin-consent"
 class AdminRoles:
     """Store authorization against internal principals, regardless of login provider."""
 
-    def __init__(self, store, pilot_emails):
+    def __init__(self, store, pilot_emails, configured_admin=""):
         self.store = store
         self.pilot_emails = frozenset(pilot_emails)
+        # AGENTCOLLAB_ADMIN_EMAIL: startup re-grants it, so a revoke must not pretend to succeed.
+        self.configured_admin = configured_admin.strip().lower()
 
     @staticmethod
     def active(db, principal):
@@ -52,6 +54,8 @@ class AdminRoles:
             account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (login,)).fetchone()
             if not account or (enabled and login not in self.pilot_emails):
                 raise StoreError("Choose an enrolled account.")
+            if not enabled and login == self.configured_admin:
+                raise StoreError("This admin is set by AGENTCOLLAB_ADMIN_EMAIL. Change that setting to remove it.")
             principal = account["workspace"]
             if enabled:
                 db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (principal,))

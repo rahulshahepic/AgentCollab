@@ -166,6 +166,14 @@ class AdminMCPTests(unittest.TestCase):
             self.assertEqual(member.get("/admin").status_code, 403)
             self.assertIn("Admin role granted.", self.post(client, "/admin", action="grant", email=self.email).text)
             self.assertEqual(member.get("/admin").status_code, 200)
+            # With another admin present, the configured admin still cannot be revoked:
+            # startup would grant it again, so the request fails visibly instead.
+            refused = self.post(client, "/admin", action="revoke", email=ADMIN_EMAIL)
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("set by AGENTCOLLAB_ADMIN_EMAIL", refused.text)
+            with self.client() as restarted:
+                restarted.cookies.update(client.cookies)
+                self.assertEqual(restarted.get("/admin").status_code, 200)
             self.assertIn("Admin role removed.", self.post(client, "/admin", action="revoke", email=self.email).text)
             self.assertEqual(member.get("/admin").status_code, 403)
             removed = self.post(client, "/admin", action="remove", email=self.email)

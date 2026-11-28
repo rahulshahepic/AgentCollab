@@ -39,7 +39,8 @@ def main():
             config = StagingConfig.from_environment(os.environ)
             if not config.admin_oauth:
                 raise ValueError("Enable staging admin OAuth first.")
-            roles = AdminRoles(Store(config.database), config.pilot_emails + tuple(filter(None, [config.admin_email])))
+            roles = AdminRoles(Store(config.database), config.pilot_emails + tuple(filter(None, [config.admin_email])),
+                               config.admin_email)
             roles.set_role(args.login, args.action == "grant")
             print("Staging admin role updated.")
         except (ValueError, StoreError) as error:

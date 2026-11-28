@@ -27,8 +27,9 @@ from .store import StoreError
 SCOPE = "message"
 ACCESS_SECONDS = 15 * 60
 GRANT_SECONDS = 30 * 24 * 60 * 60
-# A host whose refresh response is lost may retry with the token it already
-# spent. That token keeps working this long after rotation; later reuse fails.
+# A host whose refresh response is lost, or that races two refreshes, may
+# retry with the token it already spent. For this long after rotation that
+# retry returns the same replacement pair; later reuse fails.
 REFRESH_GRACE_SECONDS = 60
 CHATGPT_REDIRECT = re.compile(
     r"https://chatgpt\.com/(?:connector_platform_oauth_redirect|connector/oauth/[A-Za-z0-9_-]{1,128})"
@@ -238,15 +239,15 @@ class StagingOAuth:
                 raise TokenError("invalid_grant", str(exc)) from exc
         return await run_in_threadpool(exchange)
 
-    def issue(self, db, client_id, agent_id, now, grant_expires, *, previous_refresh=None, previous_expires=0):
+    def issue(self, db, client_id, agent_id, now, grant_expires, *, previous_refresh=None, previous_expires=0,
+              tokens=None):
         previous = db.execute("""SELECT a.workspace FROM oauth_grants g JOIN agents a ON a.id = g.agent_id
                                 WHERE g.client_id = ?""", (client_id,)).fetchone()
         current = db.execute("SELECT workspace FROM agents WHERE id = ?", (agent_id,)).fetchone()
         if previous and previous["workspace"] != current["workspace"]:
             raise TokenError("invalid_grant", "Reconnect with a separate provider registration for this workspace.")
         db.execute("DELETE FROM event_subscriptions WHERE client_id = ? AND agent_id != ?", (client_id, agent_id))
-        access = token_urlsafe(32)
-        refresh = token_urlsafe(32)
+        access, refresh = tokens or (token_urlsafe(32), token_urlsafe(32))
         lifetime = min(ACCESS_SECONDS, grant_expires - now)
         db.execute("""
             INSERT INTO oauth_grants (client_id, agent_id, access_digest, refresh_digest, access_expires,
@@ -319,13 +320,21 @@ class StagingOAuth:
                 if scopes != [SCOPE]:
                     raise TokenError("invalid_scope", "Request the message scope.")
                 digest = self.store.hash_token(refresh_token.token)
+                # The replacement pair is derived from the spent token with the
+                # issuer key, so a retry can return exactly the same pair.
+                replacement = (self.sign("rotated-access", refresh_token.token),
+                               self.sign("rotated-refresh", refresh_token.token))
                 if digest == row["refresh_digest"]:
-                    previous, until = digest, now + REFRESH_GRACE_SECONDS
-                else:
-                    # A retried refresh: issue a fresh pair without extending the window.
-                    previous, until = row["previous_refresh_digest"], row["previous_refresh_expires"]
-                return self.issue(db, client.client_id, row["agent_id"], now, row["grant_expires"],
-                                  previous_refresh=previous, previous_expires=until)
+                    return self.issue(db, client.client_id, row["agent_id"], now, row["grant_expires"],
+                                      previous_refresh=digest, previous_expires=now + REFRESH_GRACE_SECONDS,
+                                      tokens=replacement)
+                # A retry inside the grace window: only valid while the grant
+                # still holds this token's replacement. Nothing is written.
+                if (row["refresh_digest"] != self.store.hash_token(replacement[1])
+                        or row["access_digest"] != self.store.hash_token(replacement[0])):
+                    raise TokenError("invalid_grant", "Refresh token is no longer valid.")
+                return OAuthToken(access_token=replacement[0], refresh_token=replacement[1],
+                                  expires_in=max(1, row["access_expires"] - now), scope=SCOPE)
         return await run_in_threadpool(rotate)
 
     async def revoke_token(self, token):

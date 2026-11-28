@@ -10,7 +10,7 @@ from secrets import token_urlsafe
 from time import time
 from uuid import uuid4
 
-from .accounts import SESSION_SECONDS, TOKEN, digest
+from .accounts import SESSION_SECONDS, TOKEN, digest, return_path
 from .admin_oauth import AdminRoles
 from .staging import STAGING_WORKSPACE
 
@@ -53,6 +53,9 @@ class PilotAccounts:
             """)
             # Password links and sessions from before unified sign-in stay dead.
             db.execute("DELETE FROM pilot_links WHERE purpose NOT IN ('invite', 'signin')")
+            if not any(row["name"] == "target" for row in db.execute("PRAGMA table_info(pilot_links)")):
+                # Where a sign-in link lands, so an emailed link resumes a pending authorization.
+                db.execute("ALTER TABLE pilot_links ADD COLUMN target TEXT NOT NULL DEFAULT '/'")
             if self.admin_email:
                 self._ensure_admin(db)
 
@@ -91,8 +94,8 @@ class PilotAccounts:
     def issue_invite(self, email, deliver=None):
         return self.issue_link(email, "invite", INVITE_SECONDS, deliver)
 
-    def issue_sign_in(self, email, deliver=None):
-        return self.issue_link(email, "signin", SIGN_IN_SECONDS, deliver)
+    def issue_sign_in(self, email, deliver=None, target="/"):
+        return self.issue_link(email, "signin", SIGN_IN_SECONDS, deliver, return_path(target))
 
     @staticmethod
     def current_link(db, email, purpose):
@@ -105,7 +108,7 @@ class PilotAccounts:
         row = db.execute("SELECT version FROM pilot_fixture_versions WHERE email = ?", (email,)).fetchone()
         return row["version"] if row else 0
 
-    def issue_link(self, email, purpose, lifetime, deliver):
+    def issue_link(self, email, purpose, lifetime, deliver, target="/"):
         email = email.strip().lower()
         if email not in self.allowed_emails:
             return None
@@ -130,9 +133,10 @@ class PilotAccounts:
             if self.current_link(db, email, purpose) != previous or self.fixture_version(db, email) != version:
                 return None
             db.execute("""
-                INSERT INTO pilot_links (email, purpose, digest, expires) VALUES (?, ?, ?, ?)
-                ON CONFLICT (email, purpose) DO UPDATE SET digest = excluded.digest, expires = excluded.expires
-            """, (email, purpose, digest(token), time() + lifetime))
+                INSERT INTO pilot_links (email, purpose, digest, expires, target) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (email, purpose) DO UPDATE SET digest = excluded.digest, expires = excluded.expires,
+                    target = excluded.target
+            """, (email, purpose, digest(token), time() + lifetime, target))
         return token
 
     def fixture_status(self, test_account_emails):
@@ -176,7 +180,12 @@ class PilotAccounts:
         return True
 
     def redeem(self, token, purpose):
-        """Spend an invitation or sign-in code; returns a new session token or None.
+        """Spend an invitation or sign-in code; returns a new session token or None."""
+        redeemed = self.redeem_with_target(token, purpose)
+        return redeemed[0] if redeemed else None
+
+    def redeem_with_target(self, token, purpose):
+        """Spend an invitation or sign-in code; returns (session token, target) or None.
 
         Redeeming an invitation creates the account. Both kinds are single
         use and are consumed in the same transaction that opens the session.
@@ -185,7 +194,7 @@ class PilotAccounts:
             return None
         token_digest = digest(token)
         with self.store.session(write=True) as db:
-            link = db.execute("SELECT email FROM pilot_links WHERE digest = ? AND purpose = ? AND expires > ?",
+            link = db.execute("SELECT email, target FROM pilot_links WHERE digest = ? AND purpose = ? AND expires > ?",
                               (token_digest, purpose, time())).fetchone()
             if link is None or link["email"] not in self.allowed_emails:
                 return None
@@ -197,7 +206,7 @@ class PilotAccounts:
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
                            (email, f"pilot-{uuid4()}", NO_PASSWORD))
             db.execute("DELETE FROM pilot_links WHERE digest = ?", (token_digest,))
-            return self._new_session(db, email)
+            return self._new_session(db, email), return_path(link["target"])
 
     def _new_session(self, db, email):
         token = token_urlsafe(32)
