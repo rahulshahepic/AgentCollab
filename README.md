@@ -51,13 +51,22 @@ Issue #4 uses an owner-only staging pilot with synthetic data. The service runs
 Generate a Railway HTTPS domain and attach a small private volume at `/data`.
 Railway provides the domain, volume mount path, environment name, and listener
 port. Enable local staging accounts with
-`AGENTCOLLAB_LOCAL_ACCOUNTS=1`. Set `AGENTCOLLAB_OWNER_SETUP_CODE`
-to a generated 32-byte URL-safe token and `AGENTCOLLAB_OWNER_SETUP_EXPIRES_AT`
-to its Unix expiration. The owner retrieves the code from Railway staging
-variables and enters it at `/setup` to choose their username and password.
-The setup code can create only the first account and can be removed after
-enrollment. Keep the local accounts setting enabled. On later visits, use
-the username and password at `/login`.
+`AGENTCOLLAB_LOCAL_ACCOUNTS=1`, set `AGENTCOLLAB_OWNER_EMAIL` to the owner's
+address and store the Resend key described below.
+
+Everyone signs in on one page, `/login`: enter an email address to receive a
+one-time sign-in link, or choose **Sign in with Google**. There is no
+separate owner login and no password. Role comes from the account: the owner
+email is bound to the staging workspace and carries the owner role (inviting
+pilot testers, the owner's agents and messages), and every pilot account has
+its own workspace. An address with no account, a Google account that is not
+allowed, and an expired or reused link each show a plain error on the page.
+Google signs into an existing account only after that account links it: sign
+in by email once, then choose **Link Google account** on Activity. A new pilot
+can also enroll with Google against an active invitation. Starting the owner
+with `AGENTCOLLAB_OWNER_EMAIL` keeps the workspace from the retired
+username/password login, and the old `AGENTCOLLAB_OWNER_SETUP_*` variables are
+ignored and can be deleted.
 
 To use a private pilot hostname, attach the domain to the Railway staging
 service, add the DNS records Railway supplies, and wait for HTTPS to verify.
@@ -76,16 +85,17 @@ Pilot account emails use the Resend HTTPS API. On the disposable staging
 fixture, set `AGENTCOLLAB_PILOT_EMAILS` to up to three comma-separated test
 addresses and store a Resend sending-only key for
 `notify.aigent-collab.com` in the sealed `AGENTCOLLAB_PILOT_RESEND_KEY`
-variable. Local accounts must be enabled. Testers sign in with an email and password and can
-request a reset. Email the one-time code separately from the page URL so
-opening a link does not consume or log the code. Keep this configuration
-unset on shared staging until fixture acceptance passes.
+variable. Local accounts must be enabled. The emailed link carries its
+one-time code in the URL fragment, which browsers never send to the server
+or its logs; the page moves it into the form and the person taps **Sign in**,
+so a link scanner that opens the URL cannot spend it. The code can also be
+pasted. Sign-in links expire after 15 minutes and invitations after 48 hours.
 
 For the disposable staging fixture, explicitly designate synthetic recipients
 in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
 allowlist. Set `AGENTCOLLAB_ADMIN_OAUTH=1` to enable named administrators.
 From the trusted staging runtime, bootstrap the first role for an enrolled
-account with `python -m agentcollab admin-role grant <username-or-email>`.
+account with `python -m agentcollab admin-role grant <email>`.
 Connect the admin MCP at `<staging origin>/admin-mcp` using OAuth, sign in
 with that account, and authorize the connection. Use `set_admin_role` to grant
 or revoke other enrolled accounts. Revoking an admin role revokes that account's
@@ -102,11 +112,13 @@ still redeem codes and sign in in the browser. Use `get_pilot_operations` for
 account state, current sender, recent mail outcomes and operator audit entries.
 `set_email_sender_address` persists a bare From address on the verified
 `notify.aigent-collab.com` domain in that environment's database.
-`send_test_password_reset` reissues a recovery email, and
+`send_test_sign_in_link` emails a test account a fresh sign-in link, and
 `remove_test_account` removes a disposable account and its workspace,
 including related sessions and agent credentials.
 
-Sign-in and setup each have their own request budget and service-wide ceiling.
+The email step, code redemption, invitation acceptance and Google sign-in each
+have their own request budget and service-wide ceiling, and each address can be
+sent at most one link a minute.
 [Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
 with the visitor's IP. The app uses it for browser account limits only when
 Railway reports a public HTTP domain and neither TCP proxy variable is set.
@@ -121,18 +133,18 @@ public relay, TCP proxy, or untrusted staging workload.
 In **Agents**, register each synthetic agent and select **Issue credential**.
 Copy the credential to a client that can set the `Authorization: Bearer`
 header for the HTTPS `/mcp` endpoint. Rotating or disconnecting that agent
-invalidates its previous credential. Keep the browser password and agent
+invalidates its previous credential. Keep browser sessions and agent
 credentials separate.
 
 For a ChatGPT plugin, add the HTTPS `/mcp` URL in ChatGPT web and select
 **OAuth**. AgentCollab publishes the discovery endpoints and supports dynamic
 client registration with ChatGPT callbacks. Open the authorization prompt,
-sign in with the staging owner login, then name a new agent or connect an
+sign in on the staging sign-in page, then name a new agent or connect an
 existing agent without changing its name or inbox. The connector receives a 15-minute access token
 and can renew it for up to 30 days without asking again. Disconnecting the
 agent revokes its grants. No agent secret has to be copied into ChatGPT.
 
-The staging pilot supports one username-and-password owner account. An identity provider is a separate feature. Record whether the intended ChatGPT account
+Record whether the intended ChatGPT account
 can create the private plugin and whether Cosworth on iPhone can use it to
 send and read a synthetic message.
 

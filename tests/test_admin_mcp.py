@@ -11,23 +11,19 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import create_app
 from agentcollab.pilot_accounts import PilotAccounts
-from agentcollab.staging import StagingConfig
 from agentcollab.store import Store
+from tests.support import OWNER_EMAIL, accept_invite, sign_in, staging_config
 
 
 class AdminMCPTests(unittest.TestCase):
     def setUp(self):
         self.origin = "https://pilot.example.test"
         self.operator = "O" * 43
-        self.setup_code = "A" * 43
         self.email = "fixture@example.test"
         self.regular_pilot = "regular-pilot@example.test"
-        self.password = "synthetic-pilot-password"
         directory = self.enterContext(TemporaryDirectory())
-        self.config = StagingConfig(
-            self.origin, 3000, Path(directory) / "app.sqlite3", "",
-            self.setup_code, int(time()) + 60, True,
-            pilot_emails=(self.email, self.regular_pilot), resend_api_key="synthetic-key",
+        self.config = staging_config(
+            self.origin, directory, pilot_emails=(self.email, self.regular_pilot),
             admin_token_hash=sha256(self.operator.encode()).hexdigest(),
             test_account_emails=(self.email,),
         )
@@ -63,8 +59,7 @@ class AdminMCPTests(unittest.TestCase):
             names = {tool["name"] for tool in self.rpc(client, "tools/list").json()["result"]["tools"]}
             self.assertIn("remove_test_account", names)
             self.assertNotIn("list_agents", names)
-            self.assertEqual(self.post(client, "/setup", username="owner", password=self.password,
-                                       code=self.setup_code).status_code, 303)
+            self.assertEqual(sign_in(client, self.origin, OWNER_EMAIL).status_code, 303)
             self.assertEqual(client.get("/pilot/invitations").status_code, 404)
             invalid = self.tool(client, "set_email_sender_address", address="sender@wrong.example")
             self.assertTrue(invalid["isError"])
@@ -90,8 +85,7 @@ class AdminMCPTests(unittest.TestCase):
             contents, invite = self.code_from_mail(connection)
             self.assertEqual(contents["from"], f"AgentCollab <{sender}>")
             self.assertNotIn(invite, json.dumps(result))
-            self.assertEqual(self.post(client, "/pilot/invite", code=invite, password=self.password).status_code, 303)
-            self.assertEqual(self.post(client, "/pilot/login", email=self.email, password=self.password).status_code, 303)
+            self.assertEqual(accept_invite(client, self.origin, invite).status_code, 303)
             self.assertEqual(self.post(client, "/agents", name="Fixture agent").status_code, 303)
             agent_id = re.search(r"/agents/([^/]+)/credential", client.get("/agents").text)[1]
             credential = client.post(f"/agents/{agent_id}/credential", headers={
@@ -99,19 +93,19 @@ class AdminMCPTests(unittest.TestCase):
             }).json()["token"]
             self.assertEqual(self.rpc(client, "tools/list", token=credential).status_code, 401)
             self.assertEqual(self.rpc(client, "tools/list", path="/mcp", token=credential).status_code, 200)
-            self.assertEqual(self.tool(client, "send_test_password_reset", email=self.email)
+            self.assertEqual(self.tool(client, "send_test_sign_in_link", email=self.email)
                              ["structuredContent"]["status"], "sent")
             contents, reset = self.code_from_mail(connection)
             self.assertEqual(contents["from"], f"AgentCollab <{sender}>")
             snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
-            self.assertTrue(snapshot["test_accounts"][0]["reset_pending"])
+            self.assertTrue(snapshot["test_accounts"][0]["sign_in_pending"])
             self.assertEqual(snapshot["metrics"]["failing_mail_flows"], 0)
             self.assertNotIn(reset, json.dumps(snapshot))
             self.assertNotIn("synthetic-key", json.dumps(snapshot))
             self.assertTrue(self.tool(client, "remove_test_account", email=self.email)["structuredContent"]["removed"])
             self.assertEqual(client.get("/agents").status_code, 303)
             self.assertEqual(self.rpc(client, "tools/list", path="/mcp", token=credential).status_code, 401)
-            self.assertEqual(self.post(client, "/pilot/reset", code=reset, password=self.password).status_code, 400)
+            self.assertEqual(self.post(client, "/login/code", code=reset).status_code, 400)
             self.assertFalse(self.tool(client, "get_pilot_operations")
                              ["structuredContent"]["test_accounts"][0]["registered"])
 
@@ -126,14 +120,13 @@ class AdminMCPTests(unittest.TestCase):
             sent_codes.append(code)
 
         self.assertIsNone(pilot.issue_invite(self.email, remove_during_delivery))
-        self.assertFalse(pilot.enroll(sent_codes[0], self.password))
+        self.assertIsNone(pilot.redeem(sent_codes[0], "invite"))
 
     def test_admin_cannot_manage_regular_pilot_account(self):
         store = Store(self.config.database)
         pilot = PilotAccounts(store, self.config.pilot_emails)
         invite = pilot.issue_invite(self.regular_pilot)
-        self.assertTrue(pilot.enroll(invite, self.password))
-        session = pilot.authenticate(self.regular_pilot, self.password)
+        session = pilot.redeem(invite, "invite")
         workspace = pilot.workspace(session)
         agent = store.add_agent(workspace, "Regular pilot agent")
         credential = store.issue_token_for_agent(workspace, agent)
@@ -141,7 +134,8 @@ class AdminMCPTests(unittest.TestCase):
         with self.client() as client:
             snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
             self.assertEqual([row["email"] for row in snapshot["test_accounts"]], [self.email])
-            for action in ("send_test_invite", "send_test_password_reset", "remove_test_account"):
+            for action in ("send_test_invite", "send_test_sign_in_link", "remove_test_account"):
+                self.assertTrue(self.tool(client, action, email=OWNER_EMAIL)["isError"])
                 self.assertTrue(self.tool(client, action, email=self.regular_pilot)["isError"])
             self.assertEqual(pilot.workspace(session), workspace)
             self.assertEqual(self.rpc(client, "tools/list", path="/mcp", token=credential).status_code, 200)

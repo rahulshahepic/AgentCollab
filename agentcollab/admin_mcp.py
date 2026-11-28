@@ -128,12 +128,12 @@ class PilotOperations:
     def send_code(self, email, purpose):
         action = f"send_test_{purpose}"
         email = self.fixture_email(email, action)
-        path = "/pilot/invitations" if purpose == "invite" else "/pilot/reset/request"
+        path = "/pilot/invitations" if purpose == "invite" else "/login"
         retry = self.limits.consume(path + "/email", digest(email), 1, 6)
         if retry:
             self.record(action, email, "rate_limited")
             raise ToolError(f"Try again in {retry} seconds.")
-        issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_reset
+        issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_sign_in
         try:
             token = issue(email, self.deliver)
         except MailUnavailable as exc:
@@ -205,7 +205,7 @@ def create_admin_mcp(config, operations, oauth=None):
 
     @server.tool(annotations=WRITE)
     def set_email_sender_address(address: str) -> dict[str, str]:
-        """Set the From address for subsequent pilot invite and password-reset email."""
+        """Set the From address for subsequent pilot invitation and sign-in email."""
         return {"sender_address": operations.set_sender_address(address)}
 
     @server.tool(annotations=SEND)
@@ -214,9 +214,9 @@ def create_admin_mcp(config, operations, oauth=None):
         return operations.send_code(email, "invite")
 
     @server.tool(annotations=SEND)
-    def send_test_password_reset(email: str) -> dict[str, str]:
-        """Send or replace a password reset for a registered staging test account."""
-        return operations.send_code(email, "reset")
+    def send_test_sign_in_link(email: str) -> dict[str, str]:
+        """Send or replace a one-time sign-in link for a registered staging test account."""
+        return operations.send_code(email, "signin")
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False))
     def remove_test_account(email: str) -> dict[str, Any]:

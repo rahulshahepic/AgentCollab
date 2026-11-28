@@ -1,28 +1,44 @@
-"""Account persistence for the invite-only staging pilot."""
+"""Accounts for the invite-only staging pilot, including the owner.
+
+One table backs every account. The owner is the account bound to the
+staging workspace and carries the owner role; every other account is a
+pilot account in its own workspace. Everyone signs in the same way: an
+emailed one-time sign-in link, or a bound Google identity.
+"""
 
 from secrets import token_urlsafe
 from time import time
 from uuid import uuid4
 
-from argon2.exceptions import VerifyMismatchError
-
-from .accounts import PASSWORD_HASHER, PASSWORD_WORK, SESSION_SECONDS, TOKEN, digest
-
+from .accounts import SESSION_SECONDS, TOKEN, digest
 from .admin_oauth import AdminRoles
+from .staging import STAGING_WORKSPACE
+from .store import StoreError
 
 INVITE_SECONDS = 48 * 60 * 60
-RESET_SECONDS = 30 * 60
+SIGN_IN_SECONDS = 15 * 60
+OWNER = "owner"
+PILOT = "pilot"
+# Accounts created without a password keep this marker; nothing verifies it.
+NO_PASSWORD = ""
 
 
 class _Rollback(Exception):
     """Raised inside a write transaction to roll it back."""
 
 
+def role_for(workspace):
+    return OWNER if workspace == STAGING_WORKSPACE else PILOT
+
+
 class PilotAccounts:
-    def __init__(self, store, allowed_emails):
+    def __init__(self, store, allowed_emails, owner_email=""):
         self.store = store
-        self.allowed_emails = frozenset(email.strip().lower() for email in allowed_emails)
-        with store.session() as db:
+        self.owner_email = owner_email.strip().lower()
+        self.allowed_emails = frozenset(
+            {email.strip().lower() for email in allowed_emails} | ({self.owner_email} - {""})
+        )
+        with store.session(write=True) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS pilot_accounts (
                     email TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL
@@ -41,12 +57,54 @@ class PilotAccounts:
                     email TEXT PRIMARY KEY, version INTEGER NOT NULL
                 );
             """)
+            # Password links and sessions from before unified sign-in stay dead.
+            db.execute("DELETE FROM pilot_links WHERE purpose NOT IN ('invite', 'signin')")
+            if self.owner_email:
+                self._bind_owner(db)
+
+    def _bind_owner(self, db):
+        """Attach the configured owner email to the staging workspace.
+
+        The owner keeps the workspace (agents, messages, admin role) it
+        had under the retired username/password login. Changing the
+        configured address moves the account and ends its sessions.
+        """
+        row = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
+                         (self.owner_email,)).fetchone()
+        if row is not None:
+            if row["workspace"] != STAGING_WORKSPACE:
+                raise ValueError("The owner email already belongs to a pilot account.")
+            return
+        previous = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?",
+                              (STAGING_WORKSPACE,)).fetchone()
+        if previous is not None:
+            db.execute("DELETE FROM pilot_sessions WHERE email = ?", (previous["email"],))
+            db.execute("DELETE FROM pilot_links WHERE email = ?", (previous["email"],))
+            db.execute("UPDATE pilot_accounts SET email = ? WHERE workspace = ?",
+                       (self.owner_email, STAGING_WORKSPACE))
+        else:
+            db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
+                       (self.owner_email, STAGING_WORKSPACE, NO_PASSWORD))
+        db.execute("DELETE FROM pilot_links WHERE email = ?", (self.owner_email,))
+
+    def account_state(self, email):
+        """'account', 'invited' or None for an address typed on the sign-in page."""
+        email = email.strip().lower()
+        if email not in self.allowed_emails:
+            return None
+        with self.store.session() as db:
+            if db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone():
+                return "account"
+            if db.execute("SELECT 1 FROM pilot_links WHERE email = ? AND purpose = 'invite' AND expires > ?",
+                          (email, time())).fetchone():
+                return "invited"
+        return None
 
     def issue_invite(self, email, deliver=None):
         return self.issue_link(email, "invite", INVITE_SECONDS, deliver)
 
-    def issue_reset(self, email, deliver=None):
-        return self.issue_link(email, "reset", RESET_SECONDS, deliver)
+    def issue_sign_in(self, email, deliver=None):
+        return self.issue_link(email, "signin", SIGN_IN_SECONDS, deliver)
 
     @staticmethod
     def current_link(db, email, purpose):
@@ -63,9 +121,11 @@ class PilotAccounts:
         email = email.strip().lower()
         if email not in self.allowed_emails:
             return None
+        # An invitation is for an address without an account; a sign-in link needs one.
+        wants_account = purpose == "signin"
         with self.store.session() as db:
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-            if bool(registered) != (purpose == "reset"):
+            if bool(registered) != wants_account:
                 return None
             previous = self.current_link(db, email, purpose)
             version = self.fixture_version(db, email)
@@ -76,7 +136,7 @@ class PilotAccounts:
             deliver(email, purpose, token)
         with self.store.session(write=True) as db:
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-            if bool(registered) != (purpose == "reset"):
+            if bool(registered) != wants_account:
                 return None
             # An earlier code can be redeemed or replaced while mail is in flight.
             if self.current_link(db, email, purpose) != previous or self.fixture_version(db, email) != version:
@@ -96,14 +156,16 @@ class PilotAccounts:
             )}
         return [
             {"email": email, "registered": email in registered, "invite_pending": (email, "invite") in links,
-             "reset_pending": (email, "reset") in links}
+             "sign_in_pending": (email, "signin") in links}
             for email in sorted(test_account_emails)
         ]
 
     def remove_fixture(self, db, email):
-        if email not in self.allowed_emails:
+        if email not in self.allowed_emails or email == self.owner_email:
             return False
         account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+        if account is not None and account["workspace"] == STAGING_WORKSPACE:
+            raise StoreError("The owner account cannot be removed.")
         db.execute("""
             INSERT INTO pilot_fixture_versions VALUES (?, 1)
             ON CONFLICT(email) DO UPDATE SET version = version + 1
@@ -127,68 +189,28 @@ class PilotAccounts:
         db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
         return True
 
-    def enroll(self, token, password):
-        return self.redeem(token, password, "invite")
+    def redeem(self, token, purpose):
+        """Spend an invitation or sign-in code; returns a new session token or None.
 
-    def reset(self, token, password):
-        return self.redeem(token, password, "reset")
-
-    def redeem(self, token, password, purpose):
-        if not TOKEN.fullmatch(token) or not 12 <= len(password) <= 128:
-            return False
+        Redeeming an invitation creates the account. Both kinds are single
+        use and are consumed in the same transaction that opens the session.
+        """
+        if not TOKEN.fullmatch(token or "") or purpose not in {"invite", "signin"}:
+            return None
         token_digest = digest(token)
-        with self.store.session() as db:
-            link = self.find_link(db, token_digest, purpose)
-        if link is None or not PASSWORD_WORK.acquire(blocking=False):
-            return False
-        try:
-            password_hash = PASSWORD_HASHER.hash(password)
-        finally:
-            PASSWORD_WORK.release()
         with self.store.session(write=True) as db:
-            link = self.find_link(db, token_digest, purpose)
-            if link is None:
-                return False
+            link = db.execute("SELECT email FROM pilot_links WHERE digest = ? AND purpose = ? AND expires > ?",
+                              (token_digest, purpose, time())).fetchone()
+            if link is None or link["email"] not in self.allowed_emails:
+                return None
             email = link["email"]
+            registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+            if bool(registered) != (purpose == "signin"):
+                return None
             if purpose == "invite":
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
-                           (email, f"pilot-{uuid4()}", password_hash))
-            else:
-                principal = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-                AdminRoles.revoke(db, principal["workspace"])
-                db.execute("UPDATE pilot_accounts SET password_hash = ? WHERE email = ?", (password_hash, email))
-                db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
+                           (email, f"pilot-{uuid4()}", NO_PASSWORD))
             db.execute("DELETE FROM pilot_links WHERE digest = ?", (token_digest,))
-        return True
-
-    def find_link(self, db, token_digest, purpose):
-        link = db.execute("SELECT email FROM pilot_links WHERE digest = ? AND purpose = ? AND expires > ?",
-                          (token_digest, purpose, time())).fetchone()
-        return link if link and link["email"] in self.allowed_emails else None
-
-    def authenticate(self, email, password):
-        email = email.strip().lower()
-        if email not in self.allowed_emails or not 1 <= len(password) <= 128:
-            return None
-        if not PASSWORD_WORK.acquire(blocking=False):
-            return None
-        try:
-            with self.store.session() as db:
-                row = db.execute("SELECT password_hash FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
-            if not row:
-                return None
-            password_hash = row["password_hash"]
-            try:
-                PASSWORD_HASHER.verify(password_hash, password)
-            except VerifyMismatchError:
-                return None
-        finally:
-            PASSWORD_WORK.release()
-        with self.store.session(write=True) as db:
-            # The password may have changed while the verification was running.
-            if not db.execute("SELECT 1 FROM pilot_accounts WHERE email = ? AND password_hash = ?",
-                              (email, password_hash)).fetchone():
-                return None
             return self._new_session(db, email)
 
     def _new_session(self, db, email):
@@ -214,7 +236,7 @@ class PilotAccounts:
         return row["workspace"] if row else None
 
     def session_for_workspace(self, workspace):
-        """New pilot session for the account that owns a workspace.
+        """New session for the account that owns a workspace.
 
         Only for callers that established identity another way (a bound
         Google subject). The workspace lookup and the session insert
@@ -237,10 +259,10 @@ class PilotAccounts:
         bind(db, workspace) runs in the same write transaction that
         re-validates the session: the session must still exist, be
         unexpired, and belong to the account that owns the workspace
-        recorded when the linking flow started. A logout, reset or
-        account replacement between initiation and callback therefore
-        aborts the link instead of binding to whatever account the
-        email refers to by then.
+        recorded when the linking flow started. A sign-out or account
+        replacement between initiation and callback therefore aborts
+        the link instead of binding to whatever account the email
+        refers to by then.
         """
         if not TOKEN.fullmatch(session_token or ""):
             return False
@@ -267,7 +289,7 @@ class PilotAccounts:
         """First Google enrollment: account, binding and session atomically.
 
         Enrollment requires an active pilot invitation for the email,
-        exactly like the password flow: the invitation must exist,
+        exactly like the emailed invitation: the invitation must exist,
         be unexpired, and is consumed in the same write transaction.
         Google only proves control of the invited address; it does not
         replace the invitation. bind(db, workspace) also runs inside
@@ -276,19 +298,11 @@ class PilotAccounts:
         transaction, so an account created concurrently aborts the
         enrollment instead of being silently adopted: adopting an
         existing account requires the explicit authenticated linking
-        step. The new account gets an unusable random password hash,
-        so password sign-in stays impossible until a reset link sets
-        one.
+        step.
         """
         email = email.strip().lower()
         if email not in self.allowed_emails:
             return None
-        if not PASSWORD_WORK.acquire(blocking=False):
-            return None
-        try:
-            password_hash = PASSWORD_HASHER.hash(token_urlsafe(48))
-        finally:
-            PASSWORD_WORK.release()
         try:
             with self.store.session(write=True) as db:
                 if db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?",
@@ -303,7 +317,7 @@ class PilotAccounts:
                     return None
                 workspace = f"pilot-{uuid4()}"
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
-                           (email, workspace, password_hash))
+                           (email, workspace, NO_PASSWORD))
                 if not bind(db, workspace):
                     raise _Rollback
                 db.execute("DELETE FROM pilot_links WHERE digest = ?", (link["digest"],))
@@ -312,7 +326,7 @@ class PilotAccounts:
             return None
 
     def workspace(self, token):
-        if not TOKEN.fullmatch(token):
+        if not TOKEN.fullmatch(token or ""):
             return None
         with self.store.session() as db:
             row = db.execute("""

@@ -11,8 +11,9 @@ from starlette.testclient import TestClient
 from agentcollab.admin_oauth import AdminRoles
 from agentcollab.app import create_app
 from agentcollab.pilot_accounts import PilotAccounts
-from agentcollab.staging import StagingConfig, STAGING_WORKSPACE
+from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
+from tests.support import OWNER_EMAIL, sign_in, staging_config
 
 
 class AdminOAuthTests(unittest.TestCase):
@@ -20,13 +21,11 @@ class AdminOAuthTests(unittest.TestCase):
         origin = "https://pilot.example.test"
         resource = origin + "/admin-mcp"
         callback = "https://chatgpt.com/connector/oauth/admin-test"
-        password = "synthetic-password"
         email = "pilot@example.test"
         verifier = "V" * 43
         challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
         directory = self.enterContext(TemporaryDirectory())
-        config = StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", "S" * 43,
-                               int(time()) + 60, True, pilot_emails=(email,), resend_api_key="fixture",
+        config = staging_config(origin, directory, pilot_emails=(email,),
                                admin_token_hash=sha256(("B" * 43).encode()).hexdigest(),
                                test_account_emails=(email,), admin_oauth=True)
 
@@ -80,13 +79,13 @@ class AdminOAuthTests(unittest.TestCase):
                         refresh_token=token, resource=resource)
 
         with browser() as owner, browser() as pilot:
-            self.assertEqual(post(owner, "/setup", username="owner", password=password, code="S" * 43).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             store = Store(config.database)
-            roles = AdminRoles(store, [email])
-            roles.set_role("owner", True)
+            roles = AdminRoles(store, [email, OWNER_EMAIL])
+            self.assertEqual(roles.set_role(OWNER_EMAIL, True), STAGING_WORKSPACE)
             test_pilot = PilotAccounts(store, [email])
-            self.assertTrue(test_pilot.enroll(test_pilot.issue_invite(email), password))
-            self.assertEqual(post(pilot, "/pilot/login", email=email, password=password).status_code, 303)
+            self.assertIsNotNone(test_pilot.redeem(test_pilot.issue_invite(email), "invite"))
+            self.assertEqual(sign_in(pilot, origin, email).status_code, 303)
             metadata = owner.get("/.well-known/oauth-protected-resource/admin-mcp").json()
             self.assertEqual(metadata["authorization_servers"], [origin + "/admin-oauth"])
             issuer = owner.get("/.well-known/oauth-authorization-server/admin-oauth").json()
@@ -122,18 +121,16 @@ class AdminOAuthTests(unittest.TestCase):
             self.assertEqual(pilot.get("/agents").status_code, 200)
 
     def test_stale_role_does_not_count_as_a_replacement_admin(self):
-        from agentcollab.accounts import OwnerAccounts
         from agentcollab.store import StoreError
 
         directory = self.enterContext(TemporaryDirectory())
         store = Store(Path(directory) / "roles.sqlite3")
-        OwnerAccounts(store, "", 0)
         first = "first@example.test"
         stale = "stale@example.test"
         both = PilotAccounts(store, [first, stale])
         roles = AdminRoles(store, both.allowed_emails)
         for email in (first, stale):
-            self.assertTrue(both.enroll(both.issue_invite(email), "synthetic-password"))
+            self.assertIsNotNone(both.redeem(both.issue_invite(email), "invite"))
             roles.set_role(email, True)
 
         restricted = PilotAccounts(store, [first])

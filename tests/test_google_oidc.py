@@ -16,8 +16,9 @@ from starlette.testclient import TestClient
 from agentcollab.app import create_app
 from agentcollab.google_oidc import GoogleSignIn, GoogleSignInError
 from agentcollab.pilot_accounts import PilotAccounts
-from agentcollab.staging import StagingConfig
+from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
+from tests.support import OWNER_EMAIL, accept_invite, sign_in, staging_config
 
 CLIENT_ID = "1234567890-abcdefghijklmnopqrstuvwxyz123456.apps.googleusercontent.com"
 EMAILS = ("one@example.test", "two@example.test")
@@ -175,9 +176,7 @@ def build_app(test, google_configured=True):
     extra = {}
     if google_configured:
         extra = {"google_client_id": CLIENT_ID, "google_client_secret": "test-secret"}
-    config = StagingConfig(origin, 3000, Path(directory) / "app.sqlite3", "", "A" * 43,
-                           int(time()) + 600, True, pilot_emails=EMAILS,
-                           resend_api_key="test-key", **extra)
+    config = staging_config(origin, directory, pilot_emails=EMAILS, **extra)
     return origin, create_app(config.database, 3000, staging=config), config.database
 
 
@@ -204,7 +203,7 @@ class GoogleWebTests(unittest.TestCase):
     def test_sign_in_pages_hide_google_until_configured(self):
         origin, app, _ = build_app(self, google_configured=False)
         with TestClient(app, base_url=origin, follow_redirects=False) as client:
-            self.assertNotIn("Sign in with Google", client.get("/pilot/login").text)
+            self.assertNotIn("Sign in with Google", client.get("/login").text)
             self.assertEqual(client.get("/auth/google/login").status_code, 404)
 
     def test_google_round_trip_enrolls_and_signs_in(self):
@@ -216,33 +215,28 @@ class GoogleWebTests(unittest.TestCase):
         ):
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             self.assertEqual(owner.post("/pilot/invitations", headers={"Origin": origin}, data={
                 "email": EMAILS[0],
             }).status_code, 200)
-            self.assertIn("Sign in with Google", guest.get("/pilot/login").text)
+            self.assertIn("Sign in with Google", guest.get("/login").text)
+            self.assertEqual(guest.get("/").headers["location"], "/login?next=%2F")
             callback = run_google_flow(self, guest, fake)
             self.assertEqual(callback.status_code, 303)
             self.assertEqual(callback.headers["location"], "/agents")
             self.assertIn("agentcollab-session", callback.headers.get("set-cookie", ""))
             self.assertEqual(guest.get("/agents").status_code, 200)
-            # The enrolled Google account has no usable password.
+            # The account Google created also signs in by email link.
             other = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(other.close)
-            self.assertEqual(other.post("/pilot/login", headers={"Origin": origin}, data={
-                "email": EMAILS[0], "password": "whatever-12345",
-            }).status_code, 400)
+            self.assertEqual(sign_in(other, origin, EMAILS[0]).status_code, 303)
 
     def test_callback_in_a_different_browser_mints_no_session(self):
         origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             starter = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(starter.close)
             start = starter.get("/auth/google/login?next=/agents")
@@ -252,7 +246,8 @@ class GoogleWebTests(unittest.TestCase):
             self.addCleanup(stranger.close)
             callback = stranger.get(f"/auth/google/callback?code=fake&state={query['state'][0]}")
             self.assertEqual(callback.status_code, 303)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(callback.headers["location"], "/login?error=google_failed")
+            self.assertIn("Google sign-in did not complete", stranger.get(callback.headers["location"]).text)
             self.assertNotIn("agentcollab-session", callback.headers.get("set-cookie", ""))
             self.assertEqual(stranger.get("/agents").status_code, 303)
 
@@ -263,9 +258,7 @@ class GoogleWebTests(unittest.TestCase):
         with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
             "agentcollab.pilot_mail.ResendPilotMail.send_link"
         ):
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             self.assertEqual(owner.post("/pilot/invitations", headers={"Origin": origin}, data={
                 "email": EMAILS[0],
             }).status_code, 200)
@@ -281,11 +274,11 @@ class GoogleWebTests(unittest.TestCase):
             second = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(second.close)
             callback = run_google_flow(self, second, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
             self.assertEqual(second.get("/agents").status_code, 303)
             self.assertIn("First agent", first.get("/agents").text)
 
-    def test_existing_password_account_needs_explicit_linking(self):
+    def test_existing_account_needs_explicit_linking(self):
         origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
@@ -295,21 +288,21 @@ class GoogleWebTests(unittest.TestCase):
             def post(client, path, **data):
                 return client.post(path, headers={"Origin": origin}, data=data)
 
-            self.assertEqual(post(owner, "/setup", username="owner",
-                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             member = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(member.close)
             self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             _, _, invite = send.call_args.args
-            self.assertEqual(post(member, "/pilot/invite", code=invite,
-                                  password="member-password-12").status_code, 303)
-            # Google sign-in with the same email does not take the account over.
+            self.assertEqual(accept_invite(member, origin, invite).status_code, 303)
+            self.assertEqual(post(member, "/logout").status_code, 303)
+            # Google sign-in with the same email does not take the account over,
+            # and the page explains how to link it.
             fake.overrides = {"sub": "google-subject-9"}
             callback = run_google_flow(self, member, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
-            # Signed in with the password, the member links Google explicitly.
-            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
-                                  password="member-password-12").status_code, 303)
+            self.assertEqual(callback.headers["location"], "/login?error=google_not_linked")
+            self.assertIn("not linked to your AgentCollab account yet", member.get(callback.headers["location"]).text)
+            # Signed in by email link, the member links Google explicitly.
+            self.assertEqual(sign_in(member, origin, EMAILS[0]).status_code, 303)
             self.assertIn("Link Google account", member.get("/").text)
             callback = run_google_flow(self, member, fake, next_path="/")
             self.assertEqual(callback.headers["location"], "/")
@@ -326,14 +319,12 @@ class GoogleWebTests(unittest.TestCase):
         with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
             "agentcollab.pilot_mail.ResendPilotMail.send_link"
         ):
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             # Allowlisted but never invited: turned away, no account.
             callback = run_google_flow(self, guest, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
             store = Store(database)
             pilot = PilotAccounts(store, EMAILS)
             self.assertFalse(pilot.account_exists(EMAILS[0]))
@@ -363,9 +354,7 @@ class GoogleWebTests(unittest.TestCase):
     def test_google_login_start_is_rate_limited(self):
         origin, app, database = build_app(self)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             store = Store(database)
@@ -374,10 +363,11 @@ class GoogleWebTests(unittest.TestCase):
                 with store.session() as db:
                     return db.execute("SELECT COUNT(*) AS n FROM google_login_states").fetchone()["n"]
 
-            for _ in range(20):
-                self.assertEqual(guest.get("/auth/google/login").status_code, 303)
-            self.assertEqual(state_count(), 20)
-            throttled = guest.get("/auth/google/login")
+            with patch("agentcollab.rate_limits.time", return_value=time() // 60 * 60 + 1):
+                for _ in range(20):
+                    self.assertEqual(guest.get("/auth/google/login").status_code, 303)
+                self.assertEqual(state_count(), 20)
+                throttled = guest.get("/auth/google/login")
             self.assertEqual(throttled.status_code, 429)
             self.assertEqual(state_count(), 20)
 
@@ -387,14 +377,31 @@ class GoogleWebTests(unittest.TestCase):
         fake.overrides = {"sub": "google-subject-2", "email": "outside@example.test"}
         google_patches(self, fake)
         with TestClient(app, base_url=origin, follow_redirects=False) as owner:
-            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
-                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
-            }).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             callback = run_google_flow(self, guest, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(callback.headers["location"], "/login?error=google_not_allowed")
+            self.assertIn("That Google account is not allowed here", guest.get(callback.headers["location"]).text)
             self.assertEqual(guest.get("/agents").status_code, 303)
+
+    def test_owner_links_google_and_signs_in_with_the_owner_role(self):
+        origin, app, database = build_app(self)
+        fake = FakeGoogle()
+        fake.overrides = {"sub": "google-owner", "email": OWNER_EMAIL}
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+            callback = run_google_flow(self, owner, fake)
+            self.assertEqual(callback.headers["location"], "/login?error=google_not_linked")
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
+            self.assertEqual(run_google_flow(self, owner, fake, next_path="/").headers["location"], "/")
+            self.assertEqual(owner.post("/logout", headers={"Origin": origin}).status_code, 303)
+            callback = run_google_flow(self, owner, fake, next_path="/")
+            self.assertEqual(callback.headers["location"], "/")
+            self.assertIn("Invite a pilot tester", owner.get("/").text)
+            google = GoogleSignIn(Store(database), client_id=CLIENT_ID, client_secret="x",
+                                  redirect_uri=f"{origin}/auth/google/callback")
+            self.assertEqual(google.lookup("google-owner"), STAGING_WORKSPACE)
 
 
 class GoogleAccountLifetimeTests(unittest.TestCase):
@@ -408,8 +415,7 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             def post(client, path, **data):
                 return client.post(path, headers={"Origin": origin}, data=data)
 
-            self.assertEqual(post(owner, "/setup", username="owner",
-                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             # First enrollment (against an active invitation) binds
@@ -426,20 +432,19 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             with store.session(write=True) as db:
                 self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
             callback = run_google_flow(self, guest, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
-            # The same address is then re-enrolled through the password
-            # invite flow: a new account with a new workspace.
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
+            # The same address is then re-enrolled through the emailed
+            # invitation: a new account with a new workspace.
             with patch("agentcollab.rate_limits.time", return_value=time() + 61):
                 self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             _, _, invite = send.call_args.args
             member = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(member.close)
-            self.assertEqual(post(member, "/pilot/invite", code=invite,
-                                  password="member-password-12").status_code, 303)
+            self.assertEqual(accept_invite(member, origin, invite).status_code, 303)
             # The old Google subject must not sign into the replacement
             # account, and its binding is gone.
             callback = run_google_flow(self, guest, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
             self.assertEqual(guest.get("/agents").status_code, 303)
             google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
                                   redirect_uri=f"{origin}/auth/google/callback")
@@ -456,16 +461,13 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             def post(client, path, **data):
                 return client.post(path, headers={"Origin": origin}, data=data)
 
-            self.assertEqual(post(owner, "/setup", username="owner",
-                                  password="owner-password-12", code="A" * 43).status_code, 303)
+            self.assertEqual(sign_in(owner, origin, OWNER_EMAIL).status_code, 303)
             member = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(member.close)
             self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             _, _, invite = send.call_args.args
-            self.assertEqual(post(member, "/pilot/invite", code=invite,
-                                  password="member-password-12").status_code, 303)
-            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
-                                  password="member-password-12").status_code, 303)
+            self.assertEqual(accept_invite(member, origin, invite).status_code, 303)
+            self.assertEqual(sign_in(member, origin, EMAILS[0]).status_code, 303)
             # The member starts linking Google, then the account is
             # removed and the address re-enrolled before the callback.
             state = start_google_flow(self, member, fake, next_path="/")
@@ -476,14 +478,12 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             with patch("agentcollab.rate_limits.time", return_value=time() + 61):
                 self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             _, _, invite = send.call_args.args
-            self.assertEqual(post(member, "/pilot/invite", code=invite,
-                                  password="member-password-12").status_code, 303)
-            self.assertEqual(post(member, "/pilot/login", email=EMAILS[0],
-                                  password="member-password-12").status_code, 303)
+            self.assertEqual(accept_invite(member, origin, invite).status_code, 303)
+            self.assertEqual(sign_in(member, origin, EMAILS[0]).status_code, 303)
             # Completing the in-flight link against the replacement
             # account's session must fail and bind nothing.
             callback = member.get(f"/auth/google/callback?code=fake&state={state}")
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
             google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
                                   redirect_uri=f"{origin}/auth/google/callback")
             self.assertIsNone(google.lookup("google-subject-7"))
@@ -492,7 +492,7 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
             stranger = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(stranger.close)
             callback = run_google_flow(self, stranger, fake)
-            self.assertEqual(callback.headers["location"], "/pilot/login")
+            self.assertEqual(urlsplit(callback.headers["location"]).path, "/login")
 
     def test_session_issuance_never_lands_on_a_replacement_workspace(self):
         directory = self.enterContext(TemporaryDirectory())
