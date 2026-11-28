@@ -266,15 +266,19 @@ class PilotAccounts:
     def enroll_google_atomic(self, email, bind):
         """First Google enrollment: account, binding and session atomically.
 
-        bind(db, workspace) runs inside the same write transaction and
-        must return True for the enrollment to commit. The account
-        existence check is repeated inside the transaction, so an
-        account created concurrently (for example through the password
-        invite flow) aborts the enrollment instead of being silently
-        adopted: adopting an existing account requires the explicit
-        authenticated linking step. The new account gets an unusable
-        random password hash, so password sign-in stays impossible
-        until a reset link sets one.
+        Enrollment requires an active pilot invitation for the email,
+        exactly like the password flow: the invitation must exist,
+        be unexpired, and is consumed in the same write transaction.
+        Google only proves control of the invited address; it does not
+        replace the invitation. bind(db, workspace) also runs inside
+        the transaction and must return True for the enrollment to
+        commit. The account existence check is repeated inside the
+        transaction, so an account created concurrently aborts the
+        enrollment instead of being silently adopted: adopting an
+        existing account requires the explicit authenticated linking
+        step. The new account gets an unusable random password hash,
+        so password sign-in stays impossible until a reset link sets
+        one.
         """
         email = email.strip().lower()
         if email not in self.allowed_emails:
@@ -290,11 +294,19 @@ class PilotAccounts:
                 if db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?",
                               (email,)).fetchone():
                     return None
+                link = db.execute(
+                    "SELECT digest FROM pilot_links WHERE email = ?"
+                    " AND purpose = 'invite' AND expires > ?",
+                    (email, time()),
+                ).fetchone()
+                if link is None:
+                    return None
                 workspace = f"pilot-{uuid4()}"
                 db.execute("INSERT INTO pilot_accounts VALUES (?, ?, ?)",
                            (email, workspace, password_hash))
                 if not bind(db, workspace):
                     raise _Rollback
+                db.execute("DELETE FROM pilot_links WHERE digest = ?", (link["digest"],))
                 return self._new_session(db, email)
         except _Rollback:
             return None

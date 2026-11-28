@@ -211,12 +211,17 @@ class GoogleWebTests(unittest.TestCase):
         origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
-        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ):
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
             self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
                 "username": "owner", "password": "owner-password-12", "code": "A" * 43,
             }).status_code, 303)
+            self.assertEqual(owner.post("/pilot/invitations", headers={"Origin": origin}, data={
+                "email": EMAILS[0],
+            }).status_code, 200)
             self.assertIn("Sign in with Google", guest.get("/pilot/login").text)
             callback = run_google_flow(self, guest, fake)
             self.assertEqual(callback.status_code, 303)
@@ -255,10 +260,15 @@ class GoogleWebTests(unittest.TestCase):
         origin, app, _ = build_app(self)
         fake = FakeGoogle()
         google_patches(self, fake)
-        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ):
             self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
                 "username": "owner", "password": "owner-password-12", "code": "A" * 43,
             }).status_code, 303)
+            self.assertEqual(owner.post("/pilot/invitations", headers={"Origin": origin}, data={
+                "email": EMAILS[0],
+            }).status_code, 200)
             first = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(first.close)
             self.assertEqual(run_google_flow(self, first, fake).headers["location"], "/agents")
@@ -309,6 +319,68 @@ class GoogleWebTests(unittest.TestCase):
             self.assertEqual(callback.headers["location"], "/agents")
             self.assertEqual(member.get("/agents").status_code, 200)
 
+    def test_enrollment_requires_an_active_invitation(self):
+        origin, app, database = build_app(self)
+        fake = FakeGoogle()
+        google_patches(self, fake)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ):
+            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
+                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
+            }).status_code, 303)
+            guest = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(guest.close)
+            # Allowlisted but never invited: turned away, no account.
+            callback = run_google_flow(self, guest, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            store = Store(database)
+            pilot = PilotAccounts(store, EMAILS)
+            self.assertFalse(pilot.account_exists(EMAILS[0]))
+            # Once invited, the same flow enrolls and consumes the invite.
+            self.assertEqual(owner.post("/pilot/invitations", headers={"Origin": origin}, data={
+                "email": EMAILS[0],
+            }).status_code, 200)
+            callback = run_google_flow(self, guest, fake)
+            self.assertEqual(callback.headers["location"], "/agents")
+            with store.session() as db:
+                remaining = db.execute(
+                    "SELECT COUNT(*) AS n FROM pilot_links WHERE email = ? AND purpose = 'invite'",
+                    (EMAILS[0],),
+                ).fetchone()["n"]
+            self.assertEqual(remaining, 0)
+
+    def test_expired_invitation_does_not_enroll(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "app.sqlite3")
+        pilot = PilotAccounts(store, EMAILS)
+        self.assertIsNotNone(pilot.issue_invite(EMAILS[0]))
+        with store.session(write=True) as db:
+            db.execute("UPDATE pilot_links SET expires = ? WHERE email = ?", (time() - 1, EMAILS[0]))
+        self.assertIsNone(pilot.enroll_google_atomic(EMAILS[0], lambda db, workspace: True))
+        self.assertFalse(pilot.account_exists(EMAILS[0]))
+
+    def test_google_login_start_is_rate_limited(self):
+        origin, app, database = build_app(self)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner:
+            self.assertEqual(owner.post("/setup", headers={"Origin": origin}, data={
+                "username": "owner", "password": "owner-password-12", "code": "A" * 43,
+            }).status_code, 303)
+            guest = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(guest.close)
+            store = Store(database)
+
+            def state_count():
+                with store.session() as db:
+                    return db.execute("SELECT COUNT(*) AS n FROM google_login_states").fetchone()["n"]
+
+            for _ in range(20):
+                self.assertEqual(guest.get("/auth/google/login").status_code, 303)
+            self.assertEqual(state_count(), 20)
+            throttled = guest.get("/auth/google/login")
+            self.assertEqual(throttled.status_code, 429)
+            self.assertEqual(state_count(), 20)
+
     def test_google_account_outside_allowlist_is_turned_away(self):
         origin, app, _ = build_app(self)
         fake = FakeGoogle()
@@ -340,17 +412,25 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
                                   password="owner-password-12", code="A" * 43).status_code, 303)
             guest = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(guest.close)
-            # First enrollment binds google-subject-1 to a fresh workspace.
+            # First enrollment (against an active invitation) binds
+            # google-subject-1 to a fresh workspace and consumes the invite.
+            self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             self.assertEqual(run_google_flow(self, guest, fake).headers["location"], "/agents")
             self.assertEqual(post(guest, "/agents", name="Original agent", provider="").status_code, 303)
-            # The fixture account is removed, then the same address is
-            # re-enrolled through the password invite flow: a new account
-            # with a new workspace.
+            # The fixture account is removed. While the address stays on
+            # the allowlist, the old subject cannot re-enroll: removal
+            # revoked the binding and cancelled the links, and the
+            # original invite was already consumed.
             store = Store(database)
             pilot = PilotAccounts(store, EMAILS)
             with store.session(write=True) as db:
                 self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
-            self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
+            callback = run_google_flow(self, guest, fake)
+            self.assertEqual(callback.headers["location"], "/pilot/login")
+            # The same address is then re-enrolled through the password
+            # invite flow: a new account with a new workspace.
+            with patch("agentcollab.rate_limits.time", return_value=time() + 61):
+                self.assertEqual(post(owner, "/pilot/invitations", email=EMAILS[0]).status_code, 200)
             _, _, invite = send.call_args.args
             member = TestClient(app, base_url=origin, follow_redirects=False)
             self.addCleanup(member.close)
@@ -418,6 +498,7 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         store = Store(Path(directory) / "app.sqlite3")
         pilot = PilotAccounts(store, EMAILS)
+        pilot.issue_invite(EMAILS[0])
         token = pilot.enroll_google_atomic(EMAILS[0], lambda db, workspace: True)
         self.assertIsNotNone(token)
         original = pilot.workspace_for_email(EMAILS[0])
@@ -435,6 +516,7 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
         try:
             with store.session(write=True) as db:
                 self.assertTrue(pilot.remove_fixture(db, EMAILS[0]))
+            pilot.issue_invite(EMAILS[0])
             pilot.enroll_google_atomic(EMAILS[0], lambda db, workspace: True)
         finally:
             stop.set()
@@ -446,6 +528,7 @@ class GoogleAccountLifetimeTests(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         store = Store(Path(directory) / "app.sqlite3")
         pilot = PilotAccounts(store, EMAILS)
+        pilot.issue_invite(EMAILS[0])
         google = GoogleSignIn(store, client_id=CLIENT_ID, client_secret="test-secret",
                               redirect_uri="https://pilot.example.test/auth/google/callback")
         barrier = threading.Barrier(2)

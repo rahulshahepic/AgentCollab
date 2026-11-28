@@ -528,6 +528,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     async def google_login(request: Request):
         target = return_path(request.query_params.get("next", "/"))
+        peer = staging.browser_peer(request)
+        retry = await run_in_threadpool(limits.consume, "/auth/google/login", peer,
+                                        ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL)
+        if retry:
+            return page("Try again soon", "<p>Too many requests. Please try again shortly.</p>",
+                        status=429, extra_headers={"Retry-After": str(retry)})
         link_workspace = ""
         if pilot is not None:
             link_workspace = await run_in_threadpool(
