@@ -308,6 +308,8 @@ class GoogleWebTests(unittest.TestCase):
                         self.assertEqual(page.status_code, 200)
                     self.assertEqual(PilotAccounts(Store(database), (email,)).workspace(
                         guest.cookies.get(SESSION_COOKIE)), workspace)
+                    # Nothing left to link: Gmail is keyed by email, Workspace is now bound.
+                    self.assertNotIn("Link Google account", guest.get("/").text)
                     # A second Google identity with the same address: Gmail addresses are never
                     # reassigned, so the email decides; a Workspace address stays with the
                     # Google account that first signed in.

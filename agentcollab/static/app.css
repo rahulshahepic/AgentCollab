@@ -54,7 +54,8 @@ summary strong { overflow-wrap: anywhere; }
 .sign-in button { display: block; width: 100%; }
 .or { max-width: 28rem; text-align: center; color: var(--quiet); margin: 1rem 0; }
 .google { max-width: 28rem; width: 100%; justify-content: center; }
-.sign-out { margin-top: 1rem; }
+.account-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.25rem; }
+.account-actions form { margin: 0; }
 .notice { color: var(--green); font-weight: 650; }
 .admin-box { background: #fff; border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; margin-bottom: 1rem; }
 .admin-box h2 { margin: 0 0 .75rem; font-size: 1.05rem; }

@@ -61,6 +61,9 @@ class SingleSignInTests(unittest.TestCase):
         activity = self.client.get("/")
         self.assertEqual(activity.status_code, 200)
         self.assertIn('<a href="/admin">Admin</a>', activity.text)
+        # Admin is a header link on every signed-in page, not a loose link on Activity.
+        self.assertIn('<nav aria-label="Main navigation"><a href="/">Activity</a><a href="/agents" aria-current="page">'
+                      'Agents</a><a href="/admin">Admin</a></nav>', self.client.get("/agents").text)
         with TestClient(self.app(), base_url=self.origin, cookies={SESSION_COOKIE: session}) as restarted:
             self.assertEqual(restarted.get("/").status_code, 200)
         self.assertEqual(self.client.post("/logout").status_code, 403)

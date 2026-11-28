@@ -40,7 +40,7 @@ from .rate_limits import (
     ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL, INBOX_REQUESTS_PER_AGENT,
     INBOX_REQUESTS_TOTAL, RequestLimits,
 )
-from .staging import RAILWAY_HEALTH_HOST, STAGING_WORKSPACE, StagingBoundary, StagingConfig
+from .staging import RAILWAY_HEALTH_HOST, SHOW_ADMIN_NAV, STAGING_WORKSPACE, StagingBoundary, StagingConfig
 from .store import AGENT_PROVIDERS, Store, StoreError
 
 
@@ -176,7 +176,8 @@ def public_agent(agent, events):
 def page(section, body, *, status=200, extra_headers=None, script=""):
     nav = "".join(
         f'<a href="{path}"' + (' aria-current="page"' if title == section else '') + f'>{title}</a>'
-        for path, title in (("/", "Activity"), ("/agents", "Agents"))
+        for path, title in (("/", "Activity"), ("/agents", "Agents"),
+                            *((("/admin", "Admin"),) if SHOW_ADMIN_NAV.get() else ()))
     )
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -192,13 +193,14 @@ def page(section, body, *, status=200, extra_headers=None, script=""):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, is_admin=False, can_link_google=False):
+def activity_page(store, workspace, *, can_sign_out=False, can_link_google=False):
     transactions = store.activity(workspace)
-    sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
+    actions = []
     if can_link_google:
-        sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
-    if is_admin:
-        sign_out = '<p><a href="/admin">Admin</a></p>' + sign_out
+        actions.append('<a class="button secondary" href="/auth/google/login?next=/">Link Google account</a>')
+    if can_sign_out:
+        actions.append('<form method="post" action="/logout"><button class="secondary">Sign out</button></form>')
+    sign_out = f'<div class="account-actions">{"".join(actions)}</div>' if actions else ""
     if not transactions:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
                     '<a class="button" href="/agents#name">Add an agent</a></div>' + sign_out)
@@ -342,10 +344,19 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         principal = getattr(request.state, "principal", None)
         return bool(principal and roles and await run_in_threadpool(roles.allows, principal))
 
+    def needs_google_link(current):
+        """Offer linking only where it does something: not for Gmail (the email is
+        the key) and not once the account has a Google identity."""
+        if google is None or pilot is None:
+            return False
+        email = pilot.email_for_workspace(current) or ""
+        return not email.endswith(("@gmail.com", "@googlemail.com")) and not google.has_identity(current)
+
     async def activity(request: Request):
-        admin = operations is not None and await is_admin(request)
-        return await run_in_threadpool(activity_page, store, workspace(request), can_sign_out=pilot is not None,
-                                       is_admin=admin, can_link_google=google is not None)
+        current = workspace(request)
+        link = await run_in_threadpool(needs_google_link, current)
+        return await run_in_threadpool(activity_page, store, current, can_sign_out=pilot is not None,
+                                       can_link_google=link)
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -787,7 +798,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         admin_discovery = "/.well-known/oauth-authorization-server" + ISSUER_PATH
         public_admin_paths = admin_paths + admin_auth_paths + ((admin_discovery,) if admin_oauth else ())
         middleware.append(Middleware(StagingBoundary, config=staging, accounts=pilot,
-                                     admin_paths=public_admin_paths))
+                                     admin_paths=public_admin_paths, roles=roles if operations else None))
         if admin_oauth:
             metadata = next(route for route in admin_auth_routes if route.path == "/.well-known/oauth-authorization-server")
             hosted_routes.extend([
