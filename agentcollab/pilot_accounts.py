@@ -33,21 +33,39 @@ class PilotAccounts:
                 CREATE INDEX IF NOT EXISTS pilot_sessions_by_email ON pilot_sessions(email);
             """)
 
-    def issue_invite(self, email):
-        return self.issue_link(email, "invite", INVITE_SECONDS)
+    def issue_invite(self, email, deliver=None):
+        return self.issue_link(email, "invite", INVITE_SECONDS, deliver)
 
-    def issue_reset(self, email):
-        return self.issue_link(email, "reset", RESET_SECONDS)
+    def issue_reset(self, email, deliver=None):
+        return self.issue_link(email, "reset", RESET_SECONDS, deliver)
 
-    def issue_link(self, email, purpose, lifetime):
+    @staticmethod
+    def current_link(db, email, purpose):
+        row = db.execute("SELECT digest FROM pilot_links WHERE email = ? AND purpose = ?",
+                         (email, purpose)).fetchone()
+        return row["digest"] if row is not None else None
+
+    def issue_link(self, email, purpose, lifetime, deliver):
         email = email.strip().lower()
         if email not in self.allowed_emails:
             return None
+        with self.store.session() as db:
+            registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
+            if bool(registered) != (purpose == "reset"):
+                return None
+            previous = self.current_link(db, email, purpose)
+        token = token_urlsafe(32)
+        # Keep the earlier code valid during delivery and do not hold a database
+        # write lock across the provider request.
+        if deliver is not None:
+            deliver(email, purpose, token)
         with self.store.session(write=True) as db:
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
             if bool(registered) != (purpose == "reset"):
                 return None
-            token = token_urlsafe(32)
+            # An earlier code can be redeemed or replaced while mail is in flight.
+            if self.current_link(db, email, purpose) != previous:
+                return None
             db.execute("""
                 INSERT INTO pilot_links (email, purpose, digest, expires) VALUES (?, ?, ?, ?)
                 ON CONFLICT (email, purpose) DO UPDATE SET digest = excluded.digest, expires = excluded.expires

@@ -415,15 +415,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                     limits.consume, path + "/email", digest(email), 1, 6,
                 ):
                     issue = pilot.issue_invite if invite else pilot.issue_reset
-                    token = await run_in_threadpool(issue, email)
-                    if token:
-                        try:
-                            await run_in_threadpool(mail.send_link, email, "invite" if invite else "reset", token)
-                        except MailUnavailable:
-                            LOGGER.warning("Pilot account email delivery failed")
-                            if invite:
-                                return page(heading, "<p>Email delivery is unavailable. Try again in a minute.</p>",
-                                            status=503)
+                    try:
+                        await run_in_threadpool(issue, email, mail.send_link)
+                    except MailUnavailable:
+                        LOGGER.warning("Pilot account email delivery failed")
+                        if invite:
+                            return page(heading, "<p>Email delivery is unavailable. Try again in a minute.</p>",
+                                        status=503)
                 return page(heading, "<p>If the address is eligible, an email will arrive shortly.</p>")
             if login:
                 token = await run_in_threadpool(pilot.authenticate, email, password)

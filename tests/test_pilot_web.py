@@ -44,6 +44,11 @@ class PilotBrowserTests(unittest.TestCase):
                 self.assertEqual(post(owner, "/pilot/invitations", email=email).status_code, 200)
                 recipient, purpose, invite = send.call_args.args
                 self.assertEqual((recipient, purpose), (email, "invite"))
+                if i == 0:
+                    with patch("agentcollab.rate_limits.time", return_value=time() + 60):
+                        send.side_effect = MailUnavailable
+                        self.assertEqual(post(owner, "/pilot/invitations", email=email).status_code, 503)
+                        send.side_effect = None
                 self.assertEqual(post(client, "/pilot/invite", code=invite, password=password).status_code, 303)
                 self.assertEqual(post(client, "/pilot/invite", code=invite, password=password).status_code, 400)
                 self.assertEqual(post(client, "/pilot/login", email=email, password=password).status_code, 303)
@@ -98,6 +103,10 @@ class PilotBrowserTests(unittest.TestCase):
             self.assertEqual(post(clients[0], "/pilot/reset/request", email=emails[0]).status_code, 200)
             recipient, purpose, reset = send.call_args.args
             self.assertEqual((recipient, purpose), (emails[0], "reset"))
+            with patch("agentcollab.rate_limits.time", return_value=time() + 60):
+                send.side_effect = MailUnavailable
+                self.assertEqual(post(clients[0], "/pilot/reset/request", email=emails[0]).status_code, 200)
+                send.side_effect = None
             self.assertEqual(post(clients[0], "/pilot/reset", code=reset, password=password + "2").status_code, 303)
             self.assertEqual(clients[0].get("/agents").status_code, 303)
             self.assertEqual(clients[1].get("/agents").status_code, 200)
