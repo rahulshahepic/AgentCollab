@@ -53,6 +53,9 @@ class PendingConsent(BaseModel):
 
 
 class StagingOAuth:
+    scope = SCOPE
+    consent_path = "/oauth/consent"
+
     def __init__(self, store, resource, pilot=None):
         self.store = store
         self.resource = resource
@@ -60,13 +63,15 @@ class StagingOAuth:
         with store.session(write=True) as db:
             db.execute("INSERT OR IGNORE INTO oauth_issuer (id, signing_key) VALUES (1, ?)", (token_bytes(32),))
             self.signing_key = db.execute("SELECT signing_key FROM oauth_issuer WHERE id = 1").fetchone()[0]
-            # Client IDs are signed for the issuing resource, including on older databases.
-            # Deleting old-origin grants also removes their subscriptions and queued events.
-            grants = db.execute("SELECT client_id FROM oauth_grants").fetchall()
-            db.executemany("DELETE FROM oauth_grants WHERE client_id = ?", (
-                (row["client_id"],) for row in grants if self.registered_client(row["client_id"]) is None
-            ))
+            self.retire_old_grants(db)
 
+    def retire_old_grants(self, db):
+        # Client IDs are signed for the issuing resource, including on older databases.
+        # Deleting old-origin grants also removes their subscriptions and queued events.
+        grants = db.execute("SELECT client_id FROM oauth_grants").fetchall()
+        db.executemany("DELETE FROM oauth_grants WHERE client_id = ?", (
+            (row["client_id"],) for row in grants if self.registered_client(row["client_id"]) is None
+        ))
     def sign(self, purpose, value):
         message = f"{self.resource} {purpose} {value}".encode()
         return urlsafe_b64encode(hmac_digest(self.signing_key, message, "sha256")).decode().rstrip("=")
@@ -85,7 +90,7 @@ class StagingOAuth:
             client_id=client_id, client_id_issued_at=issued_at, redirect_uris=redirects,
             token_endpoint_auth_method=method,
             client_secret=None if method == "none" else self.sign("secret", client_id),
-            grant_types=["authorization_code", "refresh_token"], response_types=["code"], scope=SCOPE,
+            grant_types=["authorization_code", "refresh_token"], response_types=["code"], scope=self.scope,
         )
 
     async def register_client(self, client):
@@ -105,14 +110,14 @@ class StagingOAuth:
             client.client_secret = self.sign("secret", client.client_id)
 
     async def authorize(self, client, params):
-        if (params.resource != self.resource or params.scopes not in (None, [SCOPE])
+        if (params.resource != self.resource or params.scopes not in (None, [self.scope])
                 or not params.redirect_uri_provided_explicitly
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", params.code_challenge)):
-            raise AuthorizeError("invalid_request", "Request the message scope with S256 for this MCP endpoint.")
+            raise AuthorizeError("invalid_request", f"Request the {self.scope} scope with S256 for this MCP endpoint.")
         pending = PendingConsent(client_id=client.client_id, params=params)
         handle = token_urlsafe(32)
         await run_in_threadpool(self.save_pending, handle, pending)
-        return f"/oauth/consent?request={handle}"
+        return f"{self.consent_path}?request={handle}"
 
     def save_pending(self, handle, pending):
         now = time()
@@ -129,7 +134,11 @@ class StagingOAuth:
     def pending(self, handle):
         with self.store.session() as db:
             row = self.unexpired(db, "oauth_requests", self.store.hash_token(handle))
-        return PendingConsent.model_validate_json(row["data"]) if row else None
+        if row:
+            pending = PendingConsent.model_validate_json(row["data"])
+            if pending.params.resource == self.resource and self.registered_client(pending.client_id):
+                return pending
+        return None
 
     def compatible_agent(self, db, agent, provider):
         if agent["provider"] not in ("", "other", provider):

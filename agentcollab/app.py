@@ -11,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.routes import create_auth_routes
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -29,6 +30,7 @@ from starlette.staticfiles import StaticFiles
 
 from .accounts import OwnerAccounts, SESSION_COOKIE, SESSION_SECONDS, digest, return_path
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
+from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .events import InboxEvents
 from .oauth import SCOPE, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
@@ -263,7 +265,21 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if pilot else None
-    admin_server = create_admin_mcp(staging, operations) if operations and staging.admin_token_hash else None
+    admin_oauth = None
+    admin_auth_routes = []
+    admin_auth_paths = ()
+    if operations and staging.admin_oauth:
+        admin_oauth = AdminOAuth(store, f"{staging.origin}{ADMIN_PATH}", AdminRoles(store, pilot.allowed_emails))
+        admin_auth_routes = create_auth_routes(
+            admin_oauth, AnyHttpUrl(staging.origin + ISSUER_PATH),
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=[ADMIN_SCOPE], default_scopes=[ADMIN_SCOPE],
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+        )
+        admin_auth_paths = tuple(ISSUER_PATH + route.path for route in admin_auth_routes)
+    admin_server = (create_admin_mcp(staging, operations, admin_oauth)
+                    if operations and (admin_oauth or staging.admin_token_hash) else None)
     admin_app = admin_server.streamable_http_app() if admin_server else None
     oauth = StagingOAuth(store, f"{staging.origin}/mcp", pilot=pilot) if staging else None
     events = (
@@ -522,6 +538,38 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         })
 
+    async def admin_consent(request: Request):
+        principal = getattr(request.state, "principal", None)
+        if not principal or not await run_in_threadpool(admin_oauth.roles.allows, principal):
+            return page("Admin access required", "<p>Your account does not have the admin role.</p>", status=403)
+        if request.method == "GET":
+            handle = request.query_params.get("request", "")
+            pending = await run_in_threadpool(admin_oauth.pending, handle) if len(handle) == 43 else None
+            provider = redirect_provider(str(pending.params.redirect_uri)) if pending else None
+            if provider is None:
+                return page("Connect admin MCP", "<p>This authorization request has expired.</p>", status=400)
+            label = escape(AGENT_PROVIDERS[provider])
+            return page("Connect admin MCP", f"""
+<p>Allow {label} to manage AgentCollab pilot accounts and email settings as your account?</p>
+<form class="consent" method="post" action="{CONSENT_PATH}">
+<input type="hidden" name="request" value="{escape(handle)}">
+<button type="submit" name="decision" value="approve">Allow admin access</button>
+<button type="submit" class="secondary" name="decision" value="deny">Deny</button>
+</form>""", extra_headers={"Referrer-Policy": "no-referrer"})
+        if request.headers.get("origin") != staging.origin:
+            raise HTTPException(403)
+        form = await form_fields(request)
+        handle, decision = form.get("request", [""])[0], form.get("decision", [""])[0]
+        if len(handle) != 43 or decision not in {"approve", "deny"}:
+            raise HTTPException(400)
+        try:
+            destination = await run_in_threadpool(admin_oauth.approve, handle, principal, decision == "approve")
+        except StoreError as exc:
+            return page("Connect admin MCP", f"<p>{escape(str(exc))}</p>", status=400)
+        return RedirectResponse(destination, status_code=303, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        })
+
     async def change(request, action, *arguments):
         try:
             await run_in_threadpool(action, workspace(request), *arguments)
@@ -537,8 +585,17 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     hosted_routes = []
     if staging:
         admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()
+        admin_discovery = "/.well-known/oauth-authorization-server" + ISSUER_PATH
+        public_admin_paths = admin_paths + admin_auth_paths + ((admin_discovery,) if admin_oauth else ())
         middleware.append(Middleware(StagingBoundary, config=staging, accounts=accounts,
-                                     pilot=pilot, admin_paths=admin_paths))
+                                     pilot=pilot, admin_paths=public_admin_paths))
+        if admin_oauth:
+            metadata = next(route for route in admin_auth_routes if route.path == "/.well-known/oauth-authorization-server")
+            hosted_routes.extend([
+                Route(CONSENT_PATH, admin_consent, methods=["GET", "POST"]),
+                Route(admin_discovery, metadata.endpoint, methods=["GET", "OPTIONS"]),
+                Mount(ISSUER_PATH, routes=admin_auth_routes),
+            ])
         hosted_routes.extend([
             Route("/agents/{agent_id}/credential", credential, methods=["POST"]),
             Route("/oauth/consent", oauth_consent, methods=["GET", "POST"]),

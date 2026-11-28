@@ -71,6 +71,13 @@ class Store:
                     access_expires INTEGER NOT NULL,
                     grant_expires INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS admin_roles (principal TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS admin_oauth_grants (
+                    client_id TEXT PRIMARY KEY, principal TEXT NOT NULL
+                        REFERENCES admin_roles(principal) ON DELETE CASCADE,
+                    access_digest TEXT NOT NULL UNIQUE, refresh_digest TEXT NOT NULL UNIQUE,
+                    access_expires INTEGER NOT NULL, grant_expires INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS event_subscriptions (
                     id TEXT PRIMARY KEY,
                     client_id TEXT NOT NULL REFERENCES oauth_grants(client_id) ON DELETE CASCADE,

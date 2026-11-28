@@ -5,6 +5,7 @@ from secrets import compare_digest
 from time import time
 from typing import Any
 
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -14,11 +15,12 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl
 
 from .accounts import TOKEN, digest
+from .admin_oauth import ADMIN_SCOPE, ISSUER_PATH
+from .store import StoreError
 from .pilot_mail import MailUnavailable
 
 ADMIN_PATH = "/admin-mcp"
 ADMIN_METADATA = f"/.well-known/oauth-protected-resource{ADMIN_PATH}"
-ADMIN_SCOPE = "admin"
 OPERATOR = "staging-operator"
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
@@ -86,10 +88,13 @@ class PilotOperations:
 
     @staticmethod
     def audit(db, action, target, outcome):
+        token = get_access_token()
+        if token is None or token.subject is None:
+            raise ToolError("An admin credential is required.")
         now = int(time())
         db.execute("DELETE FROM pilot_admin_audit WHERE created < ?", (now - AUDIT_RETENTION,))
         db.execute("INSERT INTO pilot_admin_audit (created, actor, action, target, outcome) VALUES (?, ?, ?, ?, ?)",
-                   (now, OPERATOR, action, target, outcome))
+                   (now, token.subject, action, target, outcome))
 
     def record(self, action, target, outcome):
         with self.store.session(write=True) as db:
@@ -144,7 +149,10 @@ class PilotOperations:
         action = "remove_test_account"
         email = self.fixture_email(email, action)
         with self.store.session(write=True) as db:
-            removed = self.pilot.remove_fixture(db, email)
+            try:
+                removed = self.pilot.remove_fixture(db, email)
+            except StoreError as exc:
+                raise ToolError(str(exc)) from exc
             self.audit(db, action, email, "removed" if removed else "absent")
         return {"email": email, "removed": removed}
 
@@ -174,15 +182,16 @@ class PilotOperations:
         }
 
 
-def create_admin_mcp(config, operations):
+def create_admin_mcp(config, operations, oauth=None):
     resource = f"{config.origin}{ADMIN_PATH}"
     server = FastMCP(
         "AgentCollab Admin",
         instructions="Operate disposable staging accounts and transactional mail settings.",
         streamable_http_path=ADMIN_PATH, stateless_http=True, json_response=True,
         max_request_body_size=16 * 1024,
-        token_verifier=OperatorToken(config.admin_token_hash, resource),
-        auth=AuthSettings(issuer_url=AnyHttpUrl(config.origin), resource_server_url=AnyHttpUrl(resource),
+        token_verifier=oauth or OperatorToken(config.admin_token_hash, resource),
+        auth=AuthSettings(issuer_url=AnyHttpUrl(config.origin + ISSUER_PATH if oauth else config.origin),
+                          resource_server_url=AnyHttpUrl(resource),
                           required_scopes=[ADMIN_SCOPE], validate_token_resource=True),
         transport_security=TransportSecuritySettings(
             allowed_hosts=[config.host, f"{config.host}:443"], allowed_origins=[config.origin],
@@ -213,5 +222,19 @@ def create_admin_mcp(config, operations):
     def remove_test_account(email: str) -> dict[str, Any]:
         """Remove a synthetic account and its workspace data and revoke all related credentials."""
         return operations.remove_account(email)
+
+    if oauth:
+        @server.tool(annotations=WRITE)
+        def set_admin_role(login: str, enabled: bool) -> dict[str, Any]:
+            """Grant or revoke admin access for an enrolled account by its current login."""
+            actor = get_access_token().subject
+            if not 3 <= len(login) <= 254:
+                raise ToolError("Choose an enrolled account.")
+            try:
+                target = oauth.roles.set_role(login, enabled, actor=actor, audit=operations.audit)
+            except StoreError as exc:
+                operations.record("set_admin_role", "unavailable_principal", "rejected")
+                raise ToolError(str(exc)) from exc
+            return {"principal": target, "admin": enabled}
 
     return server
