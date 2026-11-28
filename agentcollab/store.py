@@ -72,6 +72,10 @@ class Store:
                     grant_expires INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS admin_roles (principal TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS admin_bootstrap (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), principal TEXT NOT NULL,
+                    from_setting INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS admin_oauth_grants (
                     client_id TEXT PRIMARY KEY, principal TEXT NOT NULL
                         REFERENCES admin_roles(principal) ON DELETE CASCADE,

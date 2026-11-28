@@ -56,16 +56,41 @@ class PilotAccounts:
             if not any(row["name"] == "target" for row in db.execute("PRAGMA table_info(pilot_links)")):
                 # Where a sign-in link lands, so an emailed link resumes a pending authorization.
                 db.execute("ALTER TABLE pilot_links ADD COLUMN target TEXT NOT NULL DEFAULT '/'")
-            if self.admin_email:
-                self._ensure_admin(db)
 
-    def _ensure_admin(self, db):
-        """Make sure the configured admin email has an account and the admin role.
+    def configure_admin(self):
+        """Apply AGENTCOLLAB_ADMIN_EMAIL at startup.
 
-        A new account takes over the workspace used before accounts existed
+        The configured address gets an account and the admin role. A new
+        account takes over the workspace used before accounts existed
         (railway-staging) when no account holds it yet, so the agents and
         messages created there stay with the person running staging.
+
+        The role the setting granted is remembered. When the setting changes
+        or is removed, that role and its admin OAuth grants are revoked,
+        unless an admin granted the role explicitly. An explicit grant clears
+        the remembered origin (see AdminRoles.set_role).
         """
+        with self.store.session(write=True) as db:
+            previous = db.execute("SELECT principal, from_setting FROM admin_bootstrap WHERE id = 1").fetchone()
+            workspace = self._ensure_admin(db) if self.admin_email else None
+            if previous and previous["principal"] != workspace and previous["from_setting"]:
+                AdminRoles.revoke(db, previous["principal"], role=True)
+                LOGGER.warning("Revoked the admin role granted by a previous AGENTCOLLAB_ADMIN_EMAIL")
+            if workspace is None:
+                db.execute("DELETE FROM admin_bootstrap WHERE id = 1")
+                return
+            if previous and previous["principal"] == workspace:
+                db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
+                return
+            had_role = AdminRoles.active(db, workspace)
+            db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
+            db.execute("""
+                INSERT INTO admin_bootstrap (id, principal, from_setting) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET principal = excluded.principal, from_setting = excluded.from_setting
+            """, (workspace, 0 if had_role else 1))
+
+    def _ensure_admin(self, db):
+        """The configured admin's workspace, creating the account if needed."""
         row = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
                          (self.admin_email,)).fetchone()
         if row is None:
@@ -76,7 +101,7 @@ class PilotAccounts:
             db.execute("DELETE FROM pilot_links WHERE email = ?", (self.admin_email,))
         else:
             workspace = row["workspace"]
-        db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (workspace,))
+        return workspace
 
     def account_state(self, email):
         """'account', 'invited' or None for an address typed on the sign-in page."""

@@ -286,6 +286,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     # One account model for everyone; admin is a role on an account.
     pilot = (PilotAccounts(store, staging.pilot_emails, staging.admin_email)
              if staging and staging.local_accounts else None)
+    if pilot:
+        pilot.configure_admin()
     google = (GoogleSignIn(store, client_id=staging.google_client_id,
                            client_secret=staging.google_client_secret,
                            redirect_uri=f"{staging.origin}/auth/google/callback")

@@ -63,7 +63,10 @@ email sender, and see accounts, mail outcomes and recent admin actions. Both
 surfaces share the same rules and audit log. The `AGENTCOLLAB_ADMIN_EMAIL`
 account always has the admin role. When it is first created it takes over the
 `railway-staging` workspace from before accounts existed, keeping those agents
-and messages. Removing that admin's role means changing the variable.
+and messages. That role can't be revoked from the site or MCP; change the
+variable instead. At the next start, changing or removing it revokes the
+role it granted, along with that account's admin MCP tokens, unless an admin
+also granted that account the role explicitly. The account stays a user.
 
 Everyone signs in on one page, `/login`: enter an email address to receive a
 one-time sign-in link, or choose **Sign in with Google**. There are no

@@ -59,6 +59,8 @@ class AdminRoles:
             principal = account["workspace"]
             if enabled:
                 db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (principal,))
+                # An explicit grant outlives a later change to AGENTCOLLAB_ADMIN_EMAIL.
+                db.execute("UPDATE admin_bootstrap SET from_setting = 0 WHERE principal = ?", (principal,))
             else:
                 self.require_replacement(db, principal)
                 self.revoke(db, principal, role=True)

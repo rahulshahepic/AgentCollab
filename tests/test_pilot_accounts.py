@@ -16,6 +16,7 @@ class PilotAccountTests(unittest.TestCase):
         self.addresses = ("one@example.test", "two@example.test", "three@example.test")
         self.admin = "admin@example.test"
         self.accounts = PilotAccounts(self.store, self.addresses, self.admin)
+        self.accounts.configure_admin()
         self.roles = AdminRoles(self.store, self.accounts.allowed_emails)
 
     def test_allowlist_one_time_links_and_workspace_isolation(self):
@@ -57,11 +58,32 @@ class PilotAccountTests(unittest.TestCase):
         workspace = self.accounts.workspace(session)
         self.assertFalse(self.roles.allows(workspace))
         promoted = PilotAccounts(self.store, self.addresses, self.addresses[0])
+        promoted.configure_admin()
         self.assertEqual(promoted.workspace(session), workspace)
         self.assertTrue(AdminRoles(self.store, promoted.allowed_emails).allows(workspace))
         # A second configured admin does not take the earlier admin's workspace.
         other = PilotAccounts(self.store, (), "new-admin@example.test")
+        other.configure_admin()
         self.assertTrue(other.workspace_for_email("new-admin@example.test").startswith("pilot-"))
+
+    def test_changing_the_setting_revokes_only_the_role_it_granted(self):
+        everyone = (*self.addresses, self.admin)
+        roles = AdminRoles(self.store, everyone)
+        # admin@ got the role from the setting; one@ is granted explicitly.
+        one = self.accounts.workspace(self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite"))
+        roles.set_role(self.addresses[0], True)
+        moved = PilotAccounts(self.store, everyone, self.addresses[0])
+        moved.configure_admin()
+        self.assertFalse(roles.allows(STAGING_WORKSPACE))
+        self.assertTrue(roles.allows(one))
+        # one@ was an explicit admin first, so dropping the setting keeps that grant.
+        PilotAccounts(self.store, everyone).configure_admin()
+        self.assertTrue(roles.allows(one))
+        # A configured admin who is later granted explicitly also keeps the role.
+        PilotAccounts(self.store, everyone, self.admin).configure_admin()
+        roles.set_role(self.admin, True)
+        PilotAccounts(self.store, everyone).configure_admin()
+        self.assertTrue(roles.allows(STAGING_WORKSPACE))
 
     def test_sign_in_links_are_single_use_replaceable_and_expire(self):
         email = self.addresses[0]
