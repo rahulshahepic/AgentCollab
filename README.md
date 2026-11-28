@@ -98,20 +98,16 @@ account state, current sender, recent mail outcomes and operator audit entries.
 including related sessions and agent credentials.
 
 Sign-in and setup each have their own request budget and service-wide ceiling.
-By default the app ignores forwarded client addresses and meters the socket
-peer. Behind Railway this can give multiple visitors a shared allowance.
-
-To meter each visitor separately, put an authenticated reverse proxy in front
-of staging. Generate a dedicated 32-byte URL-safe token, store it as a proxy
-secret, and set `AGENTCOLLAB_ACCOUNT_PROXY_TOKEN_SHA256` to its lowercase SHA-256
-digest in Railway. For sign-in and setup POSTs the proxy must replace any
-incoming `X-AgentCollab-Proxy-Token` and `X-AgentCollab-Client-IP` headers with
-its secret and the visitor's verified IP. Send these headers over HTTPS
-directly to the staging origin and keep the token out of logs and responses.
-With the digest configured, the app rejects these POSTs if the token is
-missing or invalid or the forwarded address is missing or invalid. Verify
-normal sign-in, separate visitor limits, and rejection of direct requests
-before rolling out this setting.
+[Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
+with the visitor's IP. The app uses it for browser account limits only when
+Railway reports a public HTTP domain and neither TCP proxy variable is set.
+It uses the socket peer if that configuration is absent or the header is
+missing, repeated, or invalid. Keep the HTTP proxy as the only route from
+the internet and keep the staging private network limited to trusted code.
+Trusted services can call directly and should omit `X-Real-IP`. Railway
+does not identify which path a connection took, so the direct and public
+paths share this deployment trust boundary. Recheck it before adding any
+public relay, TCP proxy, or untrusted staging workload.
 
 In **Agents**, register each synthetic agent and select **Issue credential**.
 Copy the credential to a client that can set the `Authorization: Bearer`

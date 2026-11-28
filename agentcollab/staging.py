@@ -39,7 +39,7 @@ class StagingConfig:
     local_accounts: bool = False
     event_key: str = field(default="", repr=False)
     event_discovery_only: bool = False
-    account_proxy_token_hash: str = field(default="", repr=False)
+    trust_railway_edge: bool = False
     pilot_emails: tuple[str, ...] = ()
     resend_api_key: str = field(default="", repr=False)
     admin_token_hash: str = field(default="", repr=False)
@@ -50,27 +50,23 @@ class StagingConfig:
         return self.origin.removeprefix("https://")
 
     def browser_peer(self, request):
-        if not self.account_proxy_token_hash:
-            return request.client.host if request.client and request.client.host else "unknown"
-        tokens = request.headers.getlist("x-agentcollab-proxy-token")
-        addresses = request.headers.getlist("x-agentcollab-client-ip")
-        if len(tokens) != 1 or len(addresses) != 1 or not TOKEN.fullmatch(tokens[0]):
-            return None
-        if not compare_digest(sha256(tokens[0].encode()).hexdigest(), self.account_proxy_token_hash):
-            return None
-        try:
-            return str(ip_address(addresses[0]))
-        except ValueError:
-            return None
+        if self.trust_railway_edge:
+            addresses = request.headers.getlist("x-real-ip")
+            if len(addresses) == 1 and "%" not in addresses[0]:
+                try:
+                    return str(ip_address(addresses[0]))
+                except ValueError:
+                    pass
+        return request.client.host if request.client and request.client.host else "unknown"
 
     @classmethod
     def from_environment(cls, env):
+        public_domain = env.get("RAILWAY_PUBLIC_DOMAIN", "")
         origin = env.get("AGENTCOLLAB_STAGING_ORIGIN")
         if origin is None:
-            domain = env.get("RAILWAY_PUBLIC_DOMAIN", "")
-            if not re.fullmatch(rf"{DNS_LABEL}\.up\.railway\.app", domain):
+            if not re.fullmatch(rf"{DNS_LABEL}\.up\.railway\.app", public_domain):
                 raise ValueError("A generated Railway HTTPS domain is required.")
-            origin = f"https://{domain}"
+            origin = f"https://{public_domain}"
         else:
             host = origin.removeprefix("https://")
             if (not origin.startswith("https://") or len(host) > 253
@@ -102,9 +98,6 @@ class StagingConfig:
                 Fernet(event_key)
             except (ValueError, Error) as exc:
                 raise ValueError("Configure a Fernet key for MCP Events signing secrets.") from exc
-        account_proxy_token_hash = env.get("AGENTCOLLAB_ACCOUNT_PROXY_TOKEN_SHA256", "")
-        if account_proxy_token_hash and not re.fullmatch(r"[a-f0-9]{64}", account_proxy_token_hash):
-            raise ValueError("Configure the SHA-256 digest of the generated account proxy token.")
         pilot_emails = tuple(dict.fromkeys(email.strip().lower() for email in
             env.get("AGENTCOLLAB_PILOT_EMAILS", "").split(",") if email.strip()))
         resend_api_key = env.get("AGENTCOLLAB_PILOT_RESEND_KEY", "")
@@ -119,10 +112,16 @@ class StagingConfig:
             raise ValueError("Test account addresses must be explicitly listed in the staging pilot allowlist.")
         if admin_token_hash and (not test_account_emails or not re.fullmatch(r"[a-f0-9]{64}", admin_token_hash)):
             raise ValueError("Admin MCP requires explicitly designated test accounts and a SHA-256 operator token digest.")
+        # The public HTTP edge overwrites X-Real-IP. A public TCP proxy bypasses
+        # that edge. Private staging peers are trusted under the deployment contract.
+        trust_railway_edge = bool(DNS_HOST.fullmatch(public_domain)) and not (
+            env.get("RAILWAY_TCP_PROXY_DOMAIN") or env.get("RAILWAY_TCP_PROXY_PORT")
+        )
         return cls(origin, port, volume / "agentcollab-staging.sqlite3", password_hash,
                    code, int(expires or 0), local_accounts, event_key, event_discovery_only,
-                   account_proxy_token_hash, pilot_emails=pilot_emails, resend_api_key=resend_api_key,
-                   admin_token_hash=admin_token_hash, test_account_emails=test_account_emails)
+                   trust_railway_edge=trust_railway_edge, pilot_emails=pilot_emails,
+                   resend_api_key=resend_api_key, admin_token_hash=admin_token_hash,
+                   test_account_emails=test_account_emails)
 
     def allows(self, authorization):
         scheme, _, encoded = authorization.partition(" ")
