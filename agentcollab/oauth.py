@@ -53,13 +53,23 @@ class BasicClientIdMiddleware:
     never exchange a code, refresh or revoke. For the token and revocation
     paths, copy each credential from a well-formed Basic header into the
     form when the body carries none. Authentication is unchanged: the SDK
-    still verifies the secret against the registered client and rejects a
-    header id that does not match a body id.
+    still verifies the secret against the registered client.
+
+    Normalization is restricted to the client the request names. The
+    resolver for a path returns the client that path's issuer registered,
+    and credentials are copied only when that client registered
+    client_secret_basic, so a client registered for another method is
+    never translated into it. The SDK also reads a Basic header natively
+    once a form client_id names the client, so a header the middleware
+    cannot normalize, because the client registered another method, is
+    unknown, or its credentials conflict with the body's, is refused with
+    invalid_client instead of being passed through.
     """
 
-    def __init__(self, app, paths):
+    def __init__(self, app, paths, resolvers=None):
         self.app = app
         self.paths = frozenset(paths)
+        self.resolvers = resolvers or {}
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or scope["method"] != "POST"
@@ -77,6 +87,13 @@ class BasicClientIdMiddleware:
             if not message.get("more_body"):
                 break
         credentials = self._header_credentials(scope, body)
+        if credentials is None:
+            payload = b'{"error": "invalid_client"}'
+            await send({"type": "http.response.start", "status": 401, "headers": [
+                (b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode()),
+            ]})
+            await send({"type": "http.response.body", "body": payload})
+            return
         if credentials:
             additions = b"&".join(
                 name.encode() + b"=" + quote_plus(value).encode() for name, value in credentials.items()
@@ -105,12 +122,10 @@ class BasicClientIdMiddleware:
         headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
         return headers.get("content-type", "").startswith("application/x-www-form-urlencoded")
 
-    @staticmethod
-    def _header_credentials(scope, body):
-        present = {name for name, value in parse_qsl(body.decode("utf-8", "replace")) if value}
-        missing = {"client_id", "client_secret"} - present
-        if not missing:
-            return {}
+    def _header_credentials(self, scope, body):
+        form = {}
+        for name, value in parse_qsl(body.decode("utf-8", "replace")):
+            form.setdefault(name, value)
         headers = {name: value for name, value in scope["headers"]}
         authorization = headers.get(b"authorization", b"").decode("latin-1")
         if authorization[:6].lower() != "basic ":
@@ -122,8 +137,20 @@ class BasicClientIdMiddleware:
         client_id, separator, client_secret = decoded.partition(":")
         if not separator:
             return {}
-        values = {"client_id": unquote(client_id), "client_secret": unquote(client_secret)}
-        return {name: values[name] for name in missing if values[name]}
+        header = {"client_id": unquote(client_id), "client_secret": unquote(client_secret)}
+        for name in ("client_id", "client_secret"):
+            if form.get(name) and header[name] and form[name] != header[name]:
+                return None
+        effective_id = form.get("client_id") or header["client_id"]
+        if not effective_id:
+            return {}
+        resolver = self.resolvers.get(scope["path"])
+        if resolver is not None:
+            client = resolver(effective_id)
+            if client is None or client.token_endpoint_auth_method != "client_secret_basic":
+                return None
+        return {name: header[name] for name in ("client_id", "client_secret")
+                if not form.get(name) and header[name]}
 
 
 def redirect_provider(uri):

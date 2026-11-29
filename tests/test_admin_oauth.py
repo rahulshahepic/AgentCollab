@@ -187,6 +187,60 @@ class AdminOAuthTests(unittest.TestCase):
                 "refresh_token": grant["refresh_token"], "resource": resource})
             self.assertEqual(refreshed.status_code, 400)
 
+    def test_client_secret_basic_authenticates_with_header_only(self):
+        from base64 import b64encode
+        from urllib.parse import quote
+
+        origin = "https://pilot.example.test"
+        resource = origin + "/admin-mcp"
+        callback = "https://chatgpt.com/connector/oauth/admin-test"
+        verifier = "V" * 43
+        challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
+        directory = self.enterContext(TemporaryDirectory())
+        config = staging_config(origin, directory, pilot_emails=(ADMIN_EMAIL,),
+                                admin_token_hash=sha256(("B" * 43).encode()).hexdigest(),
+                                test_account_emails=(ADMIN_EMAIL,), admin_oauth=True)
+
+        def basic(client_id, secret):
+            encoded = b64encode(f"{quote(client_id, safe='')}:{quote(secret, safe='')}".encode()).decode()
+            return {"Authorization": f"Basic {encoded}", "Origin": origin}
+
+        with TestClient(create_app(config.database, staging=config), base_url=origin,
+                        follow_redirects=False) as owner:
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL).status_code, 303)
+            store = Store(config.database)
+            roles = AdminRoles(store, [ADMIN_EMAIL])
+            self.assertEqual(roles.set_role(ADMIN_EMAIL, True), STAGING_WORKSPACE)
+            register = owner.post("/admin-oauth/register", json={
+                "redirect_uris": [callback], "token_endpoint_auth_method": "client_secret_basic",
+                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            })
+            self.assertEqual(register.status_code, 201, register.text)
+            client_id = register.json()["client_id"]
+            secret = register.json()["client_secret"]
+            auth = owner.get("/admin-oauth/authorize", params={
+                "client_id": client_id, "redirect_uri": callback, "resource": resource, "scope": "admin",
+                "code_challenge": challenge, "code_challenge_method": "S256",
+                "response_type": "code", "state": "expected-state",
+            })
+            self.assertEqual(auth.status_code, 302, auth.text)
+            handle = parse_qs(urlsplit(auth.headers["location"]).query)["request"][0]
+            allowed = owner.post("/oauth/admin-consent", headers={"Origin": origin},
+                                 data={"request": handle, "decision": "approve"})
+            self.assertEqual(allowed.status_code, 303)
+            code = parse_qs(urlsplit(allowed.headers["location"]).query)["code"][0]
+            # A basic client sends no credentials in the body, on this issuer too.
+            exchange = owner.post("/admin-oauth/token", headers=basic(client_id, secret), data={
+                "grant_type": "authorization_code", "code": code,
+                "redirect_uri": callback, "code_verifier": verifier, "resource": resource,
+            })
+            self.assertEqual(exchange.status_code, 200, exchange.text)
+            token = exchange.json()["access_token"]
+            rpc = owner.post("/admin-mcp", headers={"Authorization": f"Bearer {token}",
+                                                    "Accept": "application/json, text/event-stream"},
+                             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            self.assertEqual(rpc.status_code, 200, rpc.text)
+
     def test_stale_role_does_not_count_as_a_replacement_admin(self):
         from agentcollab.store import StoreError
 

@@ -507,6 +507,66 @@ class StagingOAuthTests(unittest.TestCase):
         self.assertEqual(revoke.status_code, 200, revoke.text)
         self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
 
+    def register_with_method(self, method):
+        registration = self.client.post("/register", json={
+            "redirect_uris": [self.redirect], "token_endpoint_auth_method": method,
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        })
+        self.assertEqual(registration.status_code, 201, registration.text)
+        return registration.json()
+
+    def approved_code(self, client_id):
+        approved = self.consent(self.authorize(client_id).headers["location"])
+        return parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+
+    def test_client_secret_post_client_cannot_authenticate_with_basic(self):
+        client = self.register_with_method("client_secret_post")
+        client_id, secret = client["client_id"], client["client_secret"]
+        code = self.approved_code(client_id)
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # The client registered for form credentials. A Basic header must not
+        # be translated into them, and the refused attempt must not spend the code.
+        refused = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        # Naming the client in the body must not let the header authenticate
+        # it either: the registered method governs, not the transport.
+        refused = self.client.post("/token", data=exchange | {"client_id": client_id},
+                                   headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange | {"client_id": client_id, "client_secret": secret})
+        self.assertEqual(response.status_code, 200, response.text)
+        tokens = response.json()
+        # Revocation is bound by the same registered method.
+        refused_revoke = self.client.post("/revoke", data={"token": tokens["refresh_token"]},
+                                          headers=self.basic_header(client_id, secret))
+        self.assertIn(refused_revoke.status_code, (400, 401), refused_revoke.text)
+        self.assertEqual(self.rpc(tokens["access_token"]).status_code, 200)
+        revoke = self.client.post("/revoke", data={
+            "client_id": client_id, "client_secret": secret, "token": tokens["refresh_token"],
+        })
+        self.assertEqual(revoke.status_code, 200, revoke.text)
+        self.assertEqual(self.rpc(tokens["access_token"]).status_code, 401)
+
+    def test_conflicting_basic_and_form_credentials_are_not_normalized(self):
+        client = self.register_with_method("client_secret_basic")
+        client_id, secret = client["client_id"], client["client_secret"]
+        code = self.approved_code(client_id)
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # The body names the client but carries the wrong secret. The correct
+        # secret in the header must not override the conflicting body value.
+        refused = self.client.post("/token", data=exchange | {
+            "client_id": client_id, "client_secret": "wrong",
+        }, headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
         bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]
         for attempt, base in enumerate(bases, start=1):

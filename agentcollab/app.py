@@ -822,10 +822,16 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return JSONResponse({"status": "ok"})
 
     allowed_hosts = [staging.host, RAILWAY_HEALTH_HOST] if staging else ["localhost", "127.0.0.1"]
+    basic_resolvers = {}
+    if oauth is not None:
+        basic_resolvers.update({"/token": oauth.registered_client, "/revoke": oauth.registered_client})
+    if admin_oauth is not None:
+        basic_resolvers.update({f"{ISSUER_PATH}/token": admin_oauth.registered_client,
+                                f"{ISSUER_PATH}/revoke": admin_oauth.registered_client})
     middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),
                   Middleware(BasicClientIdMiddleware, paths={
                       "/token", "/revoke", f"{ISSUER_PATH}/token", f"{ISSUER_PATH}/revoke",
-                  })]
+                  }, resolvers=basic_resolvers)]
     hosted_routes = []
     if staging:
         admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()
