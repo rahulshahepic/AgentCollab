@@ -95,6 +95,30 @@ class MessagingTests(unittest.TestCase):
         unread = self.result(self.bob_token, "read_inbox")["messages"]
         self.assertEqual([item["id"] for item in unread], [second["message_id"]])
 
+    def test_inbox_marks_messages_untrusted_with_provenance(self):
+        self.send()
+        inbox = self.result(self.bob_token, "read_inbox")
+        self.assertIn("untrusted", inbox["content_notice"])
+        message = inbox["messages"][0]
+        # Alice registered without a provider: sender_provider is null, not "".
+        self.assertEqual(message["provenance"], {
+            "kind": "agent_message", "trust": "untrusted",
+            "sender_id": self.alice, "sender_name": "Researcher",
+            "sender_provider": None,
+        })
+        helper, helper_token = self.register("Helper")
+        with self.store.session(write=True) as db:
+            db.execute("UPDATE agents SET provider = 'claude' WHERE id = ?", (helper,))
+        self.result(helper_token, "send_message", to_agent_id=self.bob,
+                    text="From a Claude agent.", request_id="helper-1")
+        inbox = self.result(self.bob_token, "read_inbox")
+        message = next(item for item in inbox["messages"] if item["sender_id"] == helper)
+        self.assertEqual(message["provenance"]["sender_provider"], "claude")
+        self.assertEqual(message["provenance"]["sender_name"], "Helper")
+        tools = self.rpc(self.bob_token, "tools/list", {}).json()["result"]["tools"]
+        read_inbox = next(tool for tool in tools if tool["name"] == "read_inbox")
+        self.assertIn("untrusted", read_inbox["description"])
+
     def test_workspace_isolation_and_revocation(self):
         outsider, token = self.register("Outsider", workspace="elsewhere")
         self.assertEqual(self.result(token, "list_agents")["agents"], [])
