@@ -1,13 +1,4 @@
 {
   "version": 1,
-  "claims": {
-    "28": {
-      "owner": "codex-work-pr32-conflict-resolution",
-      "batch": "issue-28-pilot-rate-limits",
-      "mode": "manual",
-      "branch": "codex/railway-visitor-limits",
-      "pr": 32,
-      "expires_at": null
-    }
-  }
+  "claims": {}
 }
