@@ -104,8 +104,26 @@ class PilotOperations:
         with self.store.session(write=True) as db:
             self.audit(db, action, target, outcome, actor)
 
-    def mail_status(self, email, purpose, status):
+    @staticmethod
+    def _retained_target(db, pilot, email, generation):
+        """The target a diagnostic write may use for an address, decided on
+        the write transaction's own connection so the decision is atomic
+        with the insert (#43). A write is stale, and its target is redacted,
+        when the address was deleted under it or has since re-enrolled: the
+        lifecycle (workspace, deleted_at) no longer matches the generation
+        the operation started under."""
+        current = pilot.deletion_state_db(db, email)
+        if generation is not None and current != generation:
+            return "deleted-account"
+        workspace, deleted_at = current
+        if deleted_at is not None and workspace is None:
+            return "deleted-account"
+        return email
+
+    def mail_status(self, email, purpose, status, *, generation=None):
         with self.store.session(write=True) as db:
+            if self._retained_target(db, self.pilot, email, generation) != email:
+                return
             now = int(time())
             db.execute("DELETE FROM pilot_mail_status WHERE updated < ?", (now - DIAGNOSTIC_RETENTION,))
             db.execute("""
@@ -113,14 +131,25 @@ class PilotOperations:
                 ON CONFLICT (email, purpose) DO UPDATE SET status = excluded.status, updated = excluded.updated
             """, (email, purpose, status, now))
 
-    def deliver(self, email, purpose, token):
-        """Share the persisted sender and safe diagnostics with browser self-service recovery."""
+    def record_for(self, action, email, outcome, actor=None, *, generation=None):
+        """Audit an action against an address, resolving the retained target
+        inside the audit's own write transaction (see _retained_target)."""
+        with self.store.session(write=True) as db:
+            target = self._retained_target(db, self.pilot, email, generation)
+            self.audit(db, action, target, outcome, actor)
+
+    def deliver(self, email, purpose, token, generation=None):
+        """Share the persisted sender and safe diagnostics with browser self-service recovery.
+
+        The generation is the account lifecycle the link request started
+        under, captured by PilotAccounts.issue_link and passed with this
+        request's own callback, never shared state."""
         try:
             self.mail.send_link(email, purpose, token, sender_address=self.sender_address())
         except MailUnavailable as exc:
-            self.mail_status(email, purpose, exc.category)
+            self.mail_status(email, purpose, exc.category, generation=generation)
             raise
-        self.mail_status(email, purpose, "accepted_by_provider")
+        self.mail_status(email, purpose, "accepted_by_provider", generation=generation)
 
     def fixture_email(self, email, action, actor=None):
         email = email.strip().lower()
@@ -136,21 +165,22 @@ class PilotOperations:
         if email not in self.pilot.allowed_emails:
             self.record(action, "outside_allowlist", "rejected", actor)
             raise ToolError("This address is not on the staging allowlist.")
+        generation = self.pilot.deletion_state(email)
         path = "/pilot/invitations" if purpose == "invite" else "/login"
         retry = self.limits.consume(path + "/email", digest(email), 1, 6)
         if retry:
-            self.record(action, email, "rate_limited", actor)
+            self.record_for(action, email, "rate_limited", actor, generation=generation)
             raise ToolError(f"Try again in {retry} seconds.")
         issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_sign_in
         try:
             token = issue(email, self.deliver)
         except MailUnavailable as exc:
-            self.record(action, email, exc.category, actor)
+            self.record_for(action, email, exc.category, actor, generation=generation)
             raise ToolError("Transactional email failed. Check the recent mail outcomes for details.") from None
         if token is None:
-            self.record(action, email, "account_state_conflict", actor)
+            self.record_for(action, email, "account_state_conflict", actor, generation=generation)
             raise ToolError("An invitation needs an address without an account; a sign-in link needs an account.")
-        self.record(action, email, "sent", actor)
+        self.record_for(action, email, "sent", actor, generation=generation)
         return {"email": email, "purpose": purpose, "status": "sent"}
 
     def remove_account(self, email, actor=None):

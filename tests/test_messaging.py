@@ -119,6 +119,29 @@ class MessagingTests(unittest.TestCase):
         read_inbox = next(tool for tool in tools if tool["name"] == "read_inbox")
         self.assertIn("untrusted", read_inbox["description"])
 
+    def test_purge_expired_deletes_old_messages_and_dead_delivery_rows(self):
+        old_id = self.send()["message_id"]
+        fresh_id = self.result(self.alice_token, "send_message", to_agent_id=self.bob,
+                               text="Fresh request", request_id="draft-2")["message_id"]
+        with self.store.session(write=True) as db:
+            db.execute("UPDATE messages SET created = strftime('%Y-%m-%dT%H:%M:%fZ','now','-31 days') "
+                       "WHERE id = ?", (old_id,))
+            db.execute("INSERT INTO oauth_grants (client_id, agent_id, access_digest, refresh_digest, "
+                       "access_expires, grant_expires) VALUES ('purge-client', ?, 'a', 'r', "
+                       "9999999999, 9999999999)", (self.bob,))
+            db.execute("INSERT INTO event_subscriptions (id, client_id, agent_id, url, secret, expires) "
+                       "VALUES ('purge-sub', 'purge-client', ?, 'https://example.test/hook', x'00', "
+                       "9999999999)", (self.bob,))
+            # An exhausted delivery row for the fresh message: diagnostics, kept 7 days only.
+            db.execute("INSERT INTO event_outbox (subscription_id, message_id, attempts, next_attempt, "
+                       "last_error) VALUES ('purge-sub', ?, 12, 1, 'gone')", (fresh_id,))
+        counts = self.store.purge_expired(12)
+        self.assertEqual(counts["messages"], 1)
+        self.assertEqual(counts["diagnostics"], 1)
+        remaining = self.result(self.bob_token, "read_inbox", unread_only=False)["messages"]
+        self.assertEqual([item["id"] for item in remaining], [fresh_id])
+        self.assertEqual(self.store.purge_expired(12), {"messages": 0, "outbox": 0, "diagnostics": 0})
+
     def test_workspace_isolation_and_revocation(self):
         outsider, token = self.register("Outsider", workspace="elsewhere")
         self.assertEqual(self.result(token, "list_agents")["agents"], [])

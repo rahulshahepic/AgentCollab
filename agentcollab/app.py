@@ -1,5 +1,6 @@
 """Web interface and MCP transport for local preview and private staging."""
 
+import asyncio
 from asyncio import TaskGroup
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
@@ -34,7 +35,7 @@ from .accounts import SESSION_COOKIE, SESSION_SECONDS, digest, return_path
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
 from .connector_docs import llms_txt, robots_txt, setup_page
-from .events import InboxEvents
+from .events import MAX_ATTEMPTS, InboxEvents
 from .google_oidc import GoogleSignIn, GoogleSignInError
 from .oauth import SCOPE, BasicClientIdMiddleware, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
@@ -49,6 +50,29 @@ from .store import AGENT_PROVIDERS, Store, StoreError
 
 LOCAL_WORKSPACE = "local-preview"
 LOGGER = getLogger(__name__)
+RETENTION_INTERVAL = 24 * 60 * 60
+RETENTION_RETRY = 60
+
+
+async def retention_loop(store, *, interval=RETENTION_INTERVAL, retry=RETENTION_RETRY):
+    """Run the retention purge on a schedule owned by the app lifespan, so
+    it runs whether or not event delivery is configured (#43). A failed
+    purge retries with backoff instead of waiting for the next interval."""
+    backoff = retry
+    while True:
+        try:
+            purged = await run_in_threadpool(store.purge_expired, MAX_ATTEMPTS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Retention purge failed; retrying with backoff")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, interval)
+            continue
+        backoff = retry
+        if any(purged.values()):
+            LOGGER.info("Retention purge removed %s", purged)
+        await asyncio.sleep(interval)
 GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
 # Sign-in errors are shown by code so a link can never inject page text.
 SIGN_IN_ERRORS = {
@@ -357,17 +381,27 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     @asynccontextmanager
     async def lifespan(app):
+        # Retention runs before anything serves (#43): a restored database
+        # sheds expired content and exhausted delivery rows first.
+        try:
+            purged = await run_in_threadpool(store.purge_expired, MAX_ATTEMPTS)
+            if any(purged.values()):
+                LOGGER.info("Startup retention purge removed %s", purged)
+        except Exception:
+            LOGGER.exception("Startup retention purge failed")
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(server.session_manager.run())
             if admin_server:
                 await stack.enter_async_context(admin_server.session_manager.run())
             tasks = await stack.enter_async_context(TaskGroup())
             worker = tasks.create_task(events.run()) if events and not events.discovery_only else None
+            retention = tasks.create_task(retention_loop(store))
             try:
                 yield
             finally:
                 if worker:
                     worker.cancel()
+                retention.cancel()
 
     async def is_admin(request):
         principal = getattr(request.state, "principal", None)
@@ -376,8 +410,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     async def activity(request: Request):
         return await run_in_threadpool(activity_page, store, workspace(request))
 
-    def settings_page(current, admin):
+    def settings_page(current, admin, *, error=None):
         email = pilot.email_for_workspace(current) or ""
+        banner = f'<p class="error" role="alert">{escape(error)}</p>' if error else ""
         gmail = email.endswith(("@gmail.com", "@googlemail.com"))
         if google is None:
             google_row = ""
@@ -394,16 +429,41 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             google_row = (f'<div class="method"><div><strong>Google</strong><span class="quiet">{note}</span></div>'
                           f'{status}</div>')
         role = ' <span class="badge">Admin</span>' if admin else ""
-        return page("Settings", f"""
+        return page("Settings", f"""{banner}
 <section class="card" aria-labelledby="account"><h2 id="account">Account</h2>
 <p><strong>{escape(email)}</strong>{role}</p></section>
 <section class="card" aria-labelledby="sign-in"><h2 id="sign-in">Sign-in methods</h2>
 <div class="method"><div><strong>Email link</strong><span class="quiet">A one-time link sent to {escape(email)}.</span></div>
 <span class="badge">On</span></div>{google_row}</section>
+<section class="card" aria-labelledby="delete-account"><h2 id="delete-account">Delete account</h2>
+<p class="quiet">Deleting removes your agents, messages and sign-ins at once and cannot be undone.</p>
+<form method="post" action="/settings/delete-account">
+<label for="confirm-email">Type your email address to confirm</label>
+<input id="confirm-email" name="confirm_email" type="email" required autocomplete="off">
+<button class="secondary">Delete my account</button></form></section>
 <form method="post" action="/logout"><button class="secondary">Sign out</button></form>""")
 
     async def settings(request: Request):
         return await run_in_threadpool(settings_page, workspace(request), getattr(request.state, "admin", False))
+
+    async def delete_account(request: Request):
+        current = workspace(request)
+        admin = getattr(request.state, "admin", False)
+        form = await browser_fields(request)
+        email = pilot.email_for_workspace(current) or ""
+        if form.get("confirm_email", [""])[0].strip().lower() != email:
+            return await run_in_threadpool(settings_page, current, admin,
+                                           error="Type your account email exactly to delete the account.")
+        try:
+            deleted = await run_in_threadpool(pilot.delete_account, email)
+        except StoreError as exc:
+            return await run_in_threadpool(settings_page, current, admin, error=str(exc))
+        if not deleted:
+            return await run_in_threadpool(settings_page, current, admin,
+                                           error="This account no longer exists.")
+        response = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+        response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="lax")
+        return response
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -899,7 +959,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(
         routes=[Route("/", activity), Route("/agents", agents, methods=["GET", "POST"]),
-                *([Route("/settings", settings)] if pilot else []),
+                *([Route("/settings", settings),
+                   Route("/settings/delete-account", delete_account, methods=["POST"])] if pilot else []),
                 Route("/agents/{agent_id}/rename", rename, methods=["POST"]),
                 Route("/agents/{agent_id}/disconnect", disconnect, methods=["POST"]),
                 Route("/health", health),

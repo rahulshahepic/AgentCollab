@@ -18,6 +18,42 @@ from tests.support import ADMIN_EMAIL, emailed_code, sign_in, staging_config
 
 
 class PilotBrowserTests(unittest.TestCase):
+    def test_settings_delete_account_flow(self):
+        origin = "https://pilot.example.test"
+        email = "doomed@example.test"
+        directory = self.enterContext(TemporaryDirectory())
+        config = staging_config(origin, directory, pilot_emails=(email,))
+        app = create_app(config.database, 3000, staging=config)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            def post(client, path, **data):
+                return client.post(path, headers={"Origin": origin}, data=data)
+
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL, send=send).status_code, 303)
+            self.assertEqual(post(owner, "/admin", action="invite", email=email).status_code, 200)
+            invite = send.call_args.args[2]
+            user = TestClient(app, base_url=origin, follow_redirects=False)
+            self.addCleanup(user.close)
+            self.assertEqual(post(user, "/pilot/invite", code=invite).status_code, 303)
+            settings = user.get("/settings")
+            self.assertEqual(settings.status_code, 200)
+            self.assertIn("Delete account", settings.text)
+            wrong = post(user, "/settings/delete-account", confirm_email="other@example.test")
+            self.assertEqual(wrong.status_code, 200)
+            self.assertIn("Type your account email exactly", wrong.text)
+            deleted = post(user, "/settings/delete-account", confirm_email=email)
+            self.assertEqual((deleted.status_code, deleted.headers["location"]), (303, "/login"))
+            # The session died with the account.
+            self.assertEqual(user.get("/settings").status_code, 303)
+            from agentcollab.store import Store
+            store = Store(config.database)
+            with store.session() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?",
+                                             (email,)).fetchone())
+                self.assertIsNotNone(db.execute("SELECT 1 FROM account_deletions").fetchone())
+
+
     def test_invite_sign_in_and_private_workspaces(self):
         origin = "https://pilot.example.test"
         emails = ("one@example.test", "two@example.test", "three@example.test")

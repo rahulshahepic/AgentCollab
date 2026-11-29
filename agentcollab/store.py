@@ -205,6 +205,28 @@ class Store:
                        (agent_id,))
             db.execute("DELETE FROM oauth_grants WHERE agent_id = ?", (agent_id,))
 
+    def purge_expired(self, exhausted_attempts):
+        """Physically delete content past its retention (#43).
+
+        Messages go at 30 days, matching the read cutoff; their replies and
+        outbox rows follow by cascade (the outbox rows are deleted first so
+        the count is honest). Delivery rows that exhausted their retries are
+        body-free diagnostics and go 7 days after their last scheduled
+        attempt. Returns the row counts for logging.
+        """
+        expired = "created <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')"
+        with self.session(write=True) as db:
+            outbox = db.execute(
+                f"DELETE FROM event_outbox WHERE message_id IN (SELECT id FROM messages WHERE {expired})"
+            ).rowcount
+            messages = db.execute(f"DELETE FROM messages WHERE {expired}").rowcount
+            diagnostics = db.execute(
+                "DELETE FROM event_outbox WHERE attempts >= ? "
+                "AND next_attempt < unixepoch() - 7 * 24 * 60 * 60",
+                (exhausted_attempts,),
+            ).rowcount
+        return {"messages": messages, "outbox": outbox, "diagnostics": diagnostics}
+
     def issue_token(self, workspace, name):
         token = secrets.token_urlsafe(32)
         with self.session(write=True) as db:

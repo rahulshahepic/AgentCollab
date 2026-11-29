@@ -13,6 +13,7 @@ from uuid import uuid4
 from .accounts import SESSION_SECONDS, TOKEN, digest, return_path
 from .admin_oauth import AdminRoles
 from .staging import STAGING_WORKSPACE
+from .store import StoreError
 
 LOGGER = getLogger(__name__)
 INVITE_SECONDS = 48 * 60 * 60
@@ -49,6 +50,9 @@ class PilotAccounts:
                 CREATE INDEX IF NOT EXISTS pilot_sessions_by_email ON pilot_sessions(email);
                 CREATE TABLE IF NOT EXISTS pilot_fixture_versions (
                     email TEXT PRIMARY KEY, version INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS account_deletions (
+                    email_digest TEXT PRIMARY KEY, deleted_at REAL NOT NULL
                 );
             """)
             # Password links and sessions from before unified sign-in stay dead.
@@ -147,12 +151,18 @@ class PilotAccounts:
                 return None
             previous = self.current_link(db, email, purpose)
             version = self.fixture_version(db, email)
+            # The lifecycle this request started under (#43). The delivery
+            # callback receives it, and the link is only persisted if the
+            # lifecycle is unchanged when delivery completes.
+            generation = self.deletion_state_db(db, email)
         token = token_urlsafe(32)
         # Keep the earlier code valid during delivery and do not hold a database
         # write lock across the provider request.
         if deliver is not None:
-            deliver(email, purpose, token)
+            deliver(email, purpose, token, generation)
         with self.store.session(write=True) as db:
+            if self.deletion_state_db(db, email) != generation:
+                return None
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
             if bool(registered) != wants_account:
                 return None
@@ -205,6 +215,86 @@ class PilotAccounts:
         db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
         db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
         return True
+
+    def delete_account(self, email):
+        """Delete a pilot account at its owner's request (#43).
+
+        Access is revoked in the same transaction that purges the content:
+        sessions, links, agents, messages, grants, subscriptions and any
+        Google identity go, along with the admin role and its grants if the
+        account held one. A sole admin cannot delete until another admin
+        exists (AdminRoles.require_replacement raises). Only a digest of
+        the address is kept, in account_deletions, so a future restore can
+        reconcile the deletion instead of resurrecting the account.
+        """
+        email = email.strip().lower()
+        with self.store.session(write=True) as db:
+            account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
+                                 (email,)).fetchone()
+            if account is None:
+                return False
+            if email == self.admin_email:
+                # Startup recreates the configured admin and regrants its
+                # role, so deleting it here would silently undo the deletion.
+                raise StoreError("Transfer the AGENTCOLLAB_ADMIN_EMAIL setting to another "
+                                 "account before deleting the configured admin account.")
+            workspace = account["workspace"]
+            AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
+            AdminRoles.revoke(db, workspace, role=True)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'google_identities'").fetchone():
+                db.execute("DELETE FROM google_identities WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM event_outbox WHERE subscription_id IN "
+                       "(SELECT id FROM event_subscriptions WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?))", (workspace,))
+            db.execute("DELETE FROM event_subscriptions WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?)", (workspace,))
+            db.execute("DELETE FROM oauth_grants WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?)", (workspace,))
+            db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
+            db.execute("DELETE FROM pilot_links WHERE email = ?", (email,))
+            db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "pilot_mail_status" in tables:
+                # Operator diagnostics keyed by address go with the account;
+                # only the digest tombstone below may keep a trace of it.
+                db.execute("DELETE FROM pilot_mail_status WHERE email = ?", (email,))
+            if "pilot_admin_audit" in tables:
+                # The audit event itself is retained for 90 days, but the
+                # deleted address is redacted from target and actor.
+                db.execute("UPDATE pilot_admin_audit SET target = 'deleted-account' "
+                           "WHERE target = ?", (email,))
+                db.execute("UPDATE pilot_admin_audit SET actor = 'deleted-account' "
+                           "WHERE actor = ?", (email,))
+            db.execute("INSERT INTO account_deletions VALUES (?, ?) "
+                       "ON CONFLICT(email_digest) DO UPDATE SET deleted_at = excluded.deleted_at",
+                       (digest(email), time()))
+        return True
+
+    def deletion_recorded(self, email):
+        """True when a deletion tombstone exists for the address (#43)."""
+        with self.store.session() as db:
+            return db.execute("SELECT 1 FROM account_deletions WHERE email_digest = ?",
+                              (digest(email.strip().lower()),)).fetchone() is not None
+
+    @staticmethod
+    def deletion_state_db(db, email):
+        """The (workspace, deleted_at) pair identifying an address's current
+        lifecycle, read on an open connection so a caller inside a write
+        transaction decides atomically with its insert (#43)."""
+        account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
+                             (email,)).fetchone()
+        tombstone = db.execute("SELECT deleted_at FROM account_deletions WHERE email_digest = ?",
+                               (digest(email),)).fetchone()
+        return (account["workspace"] if account else None,
+                tombstone["deleted_at"] if tombstone else None)
+
+    def deletion_state(self, email):
+        with self.store.session() as db:
+            return self.deletion_state_db(db, email.strip().lower())
 
     def redeem(self, token, purpose):
         """Spend an invitation or sign-in code; returns a new session token or None."""

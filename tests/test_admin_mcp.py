@@ -9,8 +9,10 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
+from agentcollab.admin_mcp import PilotOperations
 from agentcollab.app import create_app
 from agentcollab.pilot_accounts import PilotAccounts
+from agentcollab.rate_limits import RequestLimits
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
 from tests.support import ADMIN_EMAIL, accept_invite, sign_in, staging_config
@@ -55,6 +57,131 @@ class AdminMCPTests(unittest.TestCase):
     def code_from_mail(connection):
         contents = json.loads(connection.request.call_args.kwargs["body"])
         return contents, re.search(r"one-time code: (\S+)", contents["text"])[1]
+
+    def test_account_deletion_redacts_address_from_operations(self):
+        app = create_app(self.config.database, 3000, staging=self.config)
+        with TestClient(app, base_url=self.origin, follow_redirects=False) as client, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            self.assertEqual(sign_in(client, self.origin, ADMIN_EMAIL, send=send).status_code, 303)
+            self.tool(client, "send_invite", email=self.regular_pilot)
+            member = TestClient(app, base_url=self.origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(accept_invite(member, self.origin, send.call_args.args[2]).status_code, 303)
+            # A sign-in link leaves a mail outcome and an audit entry naming the address.
+            result = self.tool(client, "send_sign_in_link", email=self.regular_pilot)
+            self.assertEqual(result["structuredContent"]["status"], "sent")
+            pilot = PilotAccounts(Store(self.config.database),
+                                  (self.email, self.regular_pilot), ADMIN_EMAIL)
+            self.assertTrue(pilot.delete_account(self.regular_pilot))
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            # The allowlist roster still names the address (it is config, not
+            # history); the retained history must not.
+            history = json.dumps({
+                "latest_mail_outcomes": snapshot["latest_mail_outcomes"],
+                "recent_admin_actions": snapshot["recent_admin_actions"],
+            })
+            self.assertNotIn(self.regular_pilot, history)
+            # The audit event survives with its metadata, address redacted.
+            actions = [row for row in snapshot["recent_admin_actions"]
+                       if row["action"] == "send_sign_in_link"]
+            self.assertTrue(actions)
+            self.assertTrue(all(row["target"] == "deleted-account" for row in actions))
+
+    def test_send_racing_deletion_keeps_history_redacted(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "race.sqlite3")
+        email = "racer@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class RacingMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                # The account is deleted while this delivery is in flight;
+                # the writes that follow must not restore the address.
+                pilot.delete_account(address)
+
+        operations = PilotOperations(pilot, RacingMail(), RequestLimits(store), ())
+        with self.assertRaises(ToolError):
+            operations.send_code(email, "signin", actor="staging-operator")
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            targets = [row[0] for row in db.execute("SELECT target FROM pilot_admin_audit")]
+        self.assertTrue(targets)
+        self.assertNotIn(email, targets)
+        # Fresh invitations to the address still work afterwards.
+        fresh = PilotOperations(pilot, RacingMail(), RequestLimits(store), ())
+        self.assertEqual(fresh.send_code(email, "invite", actor="staging-operator")["status"], "sent")
+
+    def test_stale_generation_writes_stay_redacted_after_reenrollment(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "generation.sqlite3")
+        email = "returning@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class QuietMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                return None
+
+        operations = PilotOperations(pilot, QuietMail(), RequestLimits(store), ())
+        generation = pilot.deletion_state(email)
+        self.assertTrue(pilot.delete_account(email))
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+        # The address is enrolled again, but writes from the old lifecycle
+        # are stale: the mail outcome is dropped and the audit target redacted.
+        operations.mail_status(email, "signin", "accepted_by_provider", generation=generation)
+        operations.record_for("send_sign_in_link", email, "sent", "staging-operator",
+                              generation=generation)
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            targets = [row[0] for row in db.execute("SELECT target FROM pilot_admin_audit")]
+        self.assertEqual(targets, ["deleted-account"])
+        # Writes under the current lifecycle land normally.
+        operations.mail_status(email, "signin", "accepted_by_provider")
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 1)
+
+    def test_browser_delivery_binds_to_the_issuing_lifecycle(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "browser-race.sqlite3")
+        email = "browser@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class DeletingMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                pilot.delete_account(address)
+
+        operations = PilotOperations(pilot, DeletingMail(), RequestLimits(store), ())
+        # The browser path: issue_sign_in hands deliver the generation it
+        # captured, the mid-delivery deletion voids the link itself, and no
+        # diagnostic row survives for the address.
+        self.assertIsNone(pilot.issue_sign_in(email, operations.deliver))
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_links "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+        # A delivery completing late, after re-enrollment, is not recorded
+        # against the new account either.
+        stale = pilot.deletion_state(email)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+        operations.deliver(email, "signin", "late-token", generation=stale)
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
 
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"
@@ -120,7 +247,7 @@ class AdminMCPTests(unittest.TestCase):
         pilot = PilotAccounts(store, (self.email,))
         sent_codes = []
 
-        def remove_during_delivery(email, purpose, code):
+        def remove_during_delivery(email, purpose, code, generation):
             with store.session(write=True) as db:
                 pilot.remove_fixture(db, email)
             sent_codes.append(code)

@@ -137,6 +137,19 @@ including related sessions and agent credentials.
 The email step, code redemption, invitation acceptance and Google sign-in each
 have their own request budget and service-wide ceiling, and each address can be
 sent at most one link a minute.
+
+Retention and backups: message content is physically deleted 30 days after
+creation, not just hidden from reads. The purge runs at startup and daily on a
+schedule owned by the app itself, whether or not event delivery is configured;
+delivery rows that exhausted their retries are kept seven
+days past their last attempt as body-free diagnostics, and the admin audit log
+keeps 90 days. A pilot user can delete their own account from Settings: access
+is revoked and the workspace content purged in one transaction, and only a
+digest of the address is kept so a later restore can reconcile the deletion.
+Backups are explicitly disabled: no backup or snapshot path is configured for
+the staging volume. Any future backup must enforce a seven-day lifecycle and
+contain only message content younger than 23 days at capture, and a restore
+must replay the deletion records and run the startup purge before serving.
 [Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
 with the visitor's IP. The app uses it for browser account limits only when
 Railway reports a public HTTP domain and neither TCP proxy variable is set.
