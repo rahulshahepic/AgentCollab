@@ -34,7 +34,7 @@ from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, Adm
 from .connector_docs import llms_txt, robots_txt, setup_page
 from .events import InboxEvents
 from .google_oidc import GoogleSignIn, GoogleSignInError
-from .oauth import SCOPE, StagingOAuth, redirect_provider
+from .oauth import SCOPE, BasicClientIdMiddleware, StagingOAuth, redirect_provider
 from .pilot_accounts import PilotAccounts
 from .pilot_mail import MailUnavailable, ResendPilotMail
 from .rate_limits import (
@@ -822,7 +822,10 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return JSONResponse({"status": "ok"})
 
     allowed_hosts = [staging.host, RAILWAY_HEALTH_HOST] if staging else ["localhost", "127.0.0.1"]
-    middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)]
+    middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),
+                  Middleware(BasicClientIdMiddleware, paths={
+                      "/token", "/revoke", f"{ISSUER_PATH}/token", f"{ISSUER_PATH}/revoke",
+                  })]
     hosted_routes = []
     if staging:
         admin_paths = (ADMIN_PATH, ADMIN_METADATA) if admin_app else ()

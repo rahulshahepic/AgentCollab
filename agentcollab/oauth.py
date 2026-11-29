@@ -2,10 +2,11 @@
 
 import json
 import re
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+from base64 import b64decode, urlsafe_b64decode, urlsafe_b64encode
 from hmac import compare_digest, digest as hmac_digest
 from secrets import token_bytes, token_urlsafe
 from time import time
+from urllib.parse import parse_qsl, quote_plus, unquote
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -39,6 +40,90 @@ EXACT_REDIRECT_PROVIDERS = {
     "https://agent.meta.ai/api/hatch/oauth/callback": "muse",
     "https://claude.ai/api/mcp/auth_callback": "claude",
 }
+
+
+class BasicClientIdMiddleware:
+    """Copy Basic-auth credentials into the form for the SDK OAuth handlers.
+
+    The MCP SDK's client authenticator requires client_id in the form body
+    and raises "Missing client_id" before it reads the Authorization header,
+    and its token and revocation request models require both client_id and
+    client_secret as form fields. A client_secret_basic client follows
+    RFC 6749 section 2.3.1 and sends both only in that header, so it could
+    never exchange a code, refresh or revoke. For the token and revocation
+    paths, copy each credential from a well-formed Basic header into the
+    form when the body carries none. Authentication is unchanged: the SDK
+    still verifies the secret against the registered client and rejects a
+    header id that does not match a body id.
+    """
+
+    def __init__(self, app, paths):
+        self.app = app
+        self.paths = frozenset(paths)
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] not in self.paths
+                or not self._form_content(scope)):
+            await self.app(scope, receive, send)
+            return
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                await self.app(scope, self._replay(message), send)
+                return
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        credentials = self._header_credentials(scope, body)
+        if credentials:
+            additions = b"&".join(
+                name.encode() + b"=" + quote_plus(value).encode() for name, value in credentials.items()
+            )
+            body += (b"&" if body else b"") + additions
+            scope = {**scope, "headers": [
+                (name, value) for name, value in scope["headers"] if name != b"content-length"
+            ] + [(b"content-length", str(len(body)).encode())]}
+        await self.app(scope, self._replay({"type": "http.request", "body": body}), send)
+
+    @staticmethod
+    def _replay(message):
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b""}
+            sent = True
+            return message
+
+        return receive
+
+    @staticmethod
+    def _form_content(scope):
+        headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
+        return headers.get("content-type", "").startswith("application/x-www-form-urlencoded")
+
+    @staticmethod
+    def _header_credentials(scope, body):
+        present = {name for name, value in parse_qsl(body.decode("utf-8", "replace")) if value}
+        missing = {"client_id", "client_secret"} - present
+        if not missing:
+            return {}
+        headers = {name: value for name, value in scope["headers"]}
+        authorization = headers.get(b"authorization", b"").decode("latin-1")
+        if authorization[:6].lower() != "basic ":
+            return {}
+        try:
+            decoded = b64decode(authorization[6:], validate=True).decode("utf-8")
+        except ValueError:
+            return {}
+        client_id, separator, client_secret = decoded.partition(":")
+        if not separator:
+            return {}
+        values = {"client_id": unquote(client_id), "client_secret": unquote(client_secret)}
+        return {name: values[name] for name in missing if values[name]}
 
 
 def redirect_provider(uri):

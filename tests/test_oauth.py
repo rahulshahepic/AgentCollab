@@ -469,6 +469,44 @@ class StagingOAuthTests(unittest.TestCase):
         self.assertEqual(revoke.status_code, 200, revoke.text)
         self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
 
+    def basic_header(self, client_id, secret):
+        # RFC 6749 section 2.3.1: each part is form-encoded before joining.
+        from urllib.parse import quote
+        encoded = base64.b64encode(f"{quote(client_id, safe='')}:{quote(secret, safe='')}".encode()).decode()
+        return {"Authorization": f"Basic {encoded}"}
+
+    def test_client_secret_basic_authenticates_with_header_only(self):
+        registration = self.client.post("/register", json={
+            "redirect_uris": [self.redirect], "token_endpoint_auth_method": "client_secret_basic",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        })
+        self.assertEqual(registration.status_code, 201, registration.text)
+        client_id = registration.json()["client_id"]
+        secret = registration.json()["client_secret"]
+        approved = self.consent(self.authorize(client_id).headers["location"])
+        code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # A basic client sends no client_id in the body. A wrong secret is
+        # refused and does not spend the code.
+        refused = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, "wrong"))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertEqual(response.status_code, 200, response.text)
+        tokens = response.json()
+        self.assertEqual(self.result(self.rpc(tokens["access_token"]))["identity"]["id"], self.agent)
+        refreshed = self.client.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "resource": self.resource,
+        }, headers=self.basic_header(client_id, secret))
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        rotated = refreshed.json()
+        revoke = self.client.post("/revoke", data={"token": rotated["refresh_token"]},
+                                  headers=self.basic_header(client_id, secret))
+        self.assertEqual(revoke.status_code, 200, revoke.text)
+        self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
+
     def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
         bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]
         for attempt, base in enumerate(bases, start=1):

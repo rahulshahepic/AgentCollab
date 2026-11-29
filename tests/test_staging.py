@@ -127,6 +127,16 @@ class StagingTests(unittest.TestCase):
                 self.assertIn(f"{origin}/mcp", llms.text)
                 for host in ("Muse", "ChatGPT", "Claude"):
                     self.assertIn(f"## {host}", llms.text)
+                # The guides say what each host must do after connecting:
+                # ChatGPT subscribes to the inbox event from a Work task,
+                # Muse polls on a recurring job, and every host follows
+                # the same send and reply protocol.
+                for text in (guide.text, llms.text):
+                    self.assertIn("inbox.message_received", text)
+                    self.assertIn("Work task", text)
+                    self.assertIn("recurring job", text)
+                    self.assertIn("read_inbox", text)
+                    self.assertIn("reply_message", text)
                 robots = client.get("/robots.txt")
                 self.assertTrue(robots.headers["content-type"].startswith("text/plain"))
                 self.assertIn("Allow: /llms.txt$", robots.text)
