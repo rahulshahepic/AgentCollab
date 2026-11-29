@@ -70,7 +70,7 @@
       "batch": "issue-57-merge-gate",
       "mode": "manual",
       "branch": "claude/merge-gate",
-      "pr": null,
+      "pr": 58,
       "expires_at": null
     }
   }
