@@ -8,6 +8,14 @@
       "branch": "claude/retention-deletion",
       "pr": null,
       "expires_at": null
+    },
+    "37": {
+      "owner": "colombo-muse-pilot-prep-20261129",
+      "batch": "colombo-admin-grant-slide-20261129",
+      "mode": "manual",
+      "branch": "claude/admin-grant-slide",
+      "pr": null,
+      "expires_at": null
     }
   }
 }
