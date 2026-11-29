@@ -1,20 +1,12 @@
 {
   "version": 1,
   "claims": {
-    "44": {
+    "48": {
       "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-pause-delivery-health-20261129",
+      "batch": "colombo-health-activity-20261129",
       "mode": "manual",
-      "branch": "claude/pause-delivery-health",
-      "pr": 67,
-      "expires_at": null
-    },
-    "45": {
-      "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-pause-delivery-health-20261129",
-      "mode": "manual",
-      "branch": "claude/pause-delivery-health",
-      "pr": 67,
+      "branch": "claude/health-activity",
+      "pr": null,
       "expires_at": null
     }
   }
