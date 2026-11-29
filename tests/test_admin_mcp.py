@@ -210,15 +210,20 @@ class AdminMCPTests(unittest.TestCase):
                            (recipient,))
                 db.execute("INSERT INTO event_outbox (subscription_id, message_id, attempts, next_attempt, "
                            "last_error) VALUES ('metrics-sub', ?, 12, 1, 'gone')", (message_id,))
-            # A second message now that the subscription exists: the trigger queues it fresh.
-            store.send(STAGING_WORKSPACE, sender, recipient, "metrics two", "req-m2")
             store.note_worker_error("CallbackError")
+            # Exhausted rows are not queued work: the queue reads empty.
             delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
-            self.assertEqual(delivery["queued"], 2)
+            self.assertEqual(delivery["queued"], 0)
             self.assertEqual(delivery["exhausted"], 1)
-            self.assertIsNotNone(delivery["oldest_queued_age_seconds"])
+            self.assertIsNone(delivery["oldest_queued_age_seconds"])
             self.assertEqual(delivery["last_worker_error"]["class"], "CallbackError")
             self.assertFalse(delivery["paused"])
+            # A second message now that the subscription exists: the trigger queues it fresh.
+            store.send(STAGING_WORKSPACE, sender, recipient, "metrics two", "req-m2")
+            delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
+            self.assertEqual(delivery["queued"], 1)
+            self.assertEqual(delivery["exhausted"], 1)
+            self.assertIsNotNone(delivery["oldest_queued_age_seconds"])
             paused = self.tool(client, "set_delivery_pause", paused=True)["structuredContent"]
             self.assertTrue(paused["delivery_paused"])
             delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
@@ -231,9 +236,23 @@ class AdminMCPTests(unittest.TestCase):
             removed = self.tool(client, "remove_pilot_account", email=self.regular_pilot,
                                 confirm_email=self.regular_pilot)["structuredContent"]
             self.assertTrue(removed["removed"])
-            self.assertFalse(self.account(
-                self.tool(client, "get_pilot_operations")["structuredContent"],
-                self.regular_pilot)["registered"])
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            self.assertFalse(self.account(snapshot, self.regular_pilot)["registered"])
+            # The removal's own audit record must not write the address back.
+            removals = [row for row in snapshot["recent_admin_actions"]
+                        if row["action"] == "remove_pilot_account"]
+            self.assertTrue(removals)
+            self.assertEqual({row["target"] for row in removals}, {"deleted-account"})
+            # A retry against the deleted account stays redacted too.
+            retry = self.tool(client, "remove_pilot_account", email=self.regular_pilot,
+                              confirm_email=self.regular_pilot)["structuredContent"]
+            self.assertFalse(retry["removed"])
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            removals = [row for row in snapshot["recent_admin_actions"]
+                        if row["action"] == "remove_pilot_account"]
+            self.assertEqual({row["target"] for row in removals}, {"deleted-account"})
+            self.assertLessEqual({"removed", "absent"},
+                                 {row["outcome"] for row in removals})
             # The configured admin cannot be removed until the setting moves.
             blocked = self.tool(client, "remove_pilot_account", email=ADMIN_EMAIL,
                                 confirm_email=ADMIN_EMAIL)

@@ -198,15 +198,20 @@ class PilotOperations:
         if email not in self.pilot.allowed_emails:
             self.record(action, "outside_allowlist", "rejected", actor)
             raise ToolError("This address is not on the staging allowlist.")
+        # Every outcome is audited through the lifecycle-aware path bound to
+        # the state captured here, so a completed (or earlier) deletion
+        # redacts the target instead of writing the address back (#43).
+        generation = self.pilot.deletion_state(email)
         if confirm_email.strip().lower() != email:
-            self.record(action, email, "confirmation_mismatch", actor)
+            self.record_for(action, email, "confirmation_mismatch", actor, generation=generation)
             raise ToolError("Repeat the exact address as confirm_email to remove this account.")
         try:
             removed = self.pilot.delete_account(email)
         except StoreError as exc:
-            self.record(action, email, "rejected", actor)
+            self.record_for(action, email, "rejected", actor, generation=generation)
             raise ToolError(str(exc)) from exc
-        self.record(action, email, "removed" if removed else "absent", actor)
+        self.record_for(action, email, "removed" if removed else "absent", actor,
+                        generation=generation)
         return {"email": email, "removed": removed}
 
     def remove_account(self, email, actor=None):
@@ -249,7 +254,8 @@ class PilotOperations:
                 SELECT count(*) AS queued,
                        CAST(strftime('%s', 'now') - strftime('%s', min(m.created)) AS INTEGER) AS oldest_age
                 FROM event_outbox j JOIN messages m ON m.id = j.message_id
-            """).fetchone()
+                WHERE j.attempts < ?
+            """, (MAX_ATTEMPTS,)).fetchone()
             exhausted = db.execute("SELECT count(*) FROM event_outbox WHERE attempts >= ?",
                                    (MAX_ATTEMPTS,)).fetchone()[0]
             worker = db.execute("SELECT last_error_class, last_error_at, last_success_at "
