@@ -6,7 +6,7 @@
       "batch": "colombo-resend-docs-20261129",
       "mode": "manual",
       "branch": "claude/resend-docs",
-      "pr": null,
+      "pr": 62,
       "expires_at": null
     }
   }
