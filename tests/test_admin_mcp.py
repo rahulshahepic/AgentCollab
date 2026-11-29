@@ -151,6 +151,38 @@ class AdminMCPTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
                                         "WHERE email = ?", (email,)).fetchone()[0], 1)
 
+    def test_browser_delivery_binds_to_the_issuing_lifecycle(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "browser-race.sqlite3")
+        email = "browser@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class DeletingMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                pilot.delete_account(address)
+
+        operations = PilotOperations(pilot, DeletingMail(), RequestLimits(store), ())
+        # The browser path: issue_sign_in hands deliver the generation it
+        # captured, the mid-delivery deletion voids the link itself, and no
+        # diagnostic row survives for the address.
+        self.assertIsNone(pilot.issue_sign_in(email, operations.deliver))
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_links "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+        # A delivery completing late, after re-enrollment, is not recorded
+        # against the new account either.
+        stale = pilot.deletion_state(email)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+        operations.deliver(email, "signin", "late-token", generation=stale)
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"
         with self.client() as client, patch("agentcollab.pilot_mail.HTTPSConnection") as https:
@@ -215,7 +247,7 @@ class AdminMCPTests(unittest.TestCase):
         pilot = PilotAccounts(store, (self.email,))
         sent_codes = []
 
-        def remove_during_delivery(email, purpose, code):
+        def remove_during_delivery(email, purpose, code, generation):
             with store.session(write=True) as db:
                 pilot.remove_fixture(db, email)
             sent_codes.append(code)

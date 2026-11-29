@@ -151,12 +151,18 @@ class PilotAccounts:
                 return None
             previous = self.current_link(db, email, purpose)
             version = self.fixture_version(db, email)
+            # The lifecycle this request started under (#43). The delivery
+            # callback receives it, and the link is only persisted if the
+            # lifecycle is unchanged when delivery completes.
+            generation = self.deletion_state_db(db, email)
         token = token_urlsafe(32)
         # Keep the earlier code valid during delivery and do not hold a database
         # write lock across the provider request.
         if deliver is not None:
-            deliver(email, purpose, token)
+            deliver(email, purpose, token, generation)
         with self.store.session(write=True) as db:
+            if self.deletion_state_db(db, email) != generation:
+                return None
             registered = db.execute("SELECT 1 FROM pilot_accounts WHERE email = ?", (email,)).fetchone()
             if bool(registered) != wants_account:
                 return None

@@ -47,7 +47,6 @@ class PilotOperations:
         self.mail = mail
         self.limits = limits
         self.store = pilot.store
-        self._inflight = {}
         self.test_account_emails = frozenset(test_account_emails) & pilot.allowed_emails
         with self.store.session() as db:
             db.executescript("""
@@ -139,9 +138,12 @@ class PilotOperations:
             target = self._retained_target(db, self.pilot, email, generation)
             self.audit(db, action, target, outcome, actor)
 
-    def deliver(self, email, purpose, token):
-        """Share the persisted sender and safe diagnostics with browser self-service recovery."""
-        generation = self._inflight.get(email)
+    def deliver(self, email, purpose, token, generation=None):
+        """Share the persisted sender and safe diagnostics with browser self-service recovery.
+
+        The generation is the account lifecycle the link request started
+        under, captured by PilotAccounts.issue_link and passed with this
+        request's own callback, never shared state."""
         try:
             self.mail.send_link(email, purpose, token, sender_address=self.sender_address())
         except MailUnavailable as exc:
@@ -170,14 +172,11 @@ class PilotOperations:
             self.record_for(action, email, "rate_limited", actor, generation=generation)
             raise ToolError(f"Try again in {retry} seconds.")
         issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_sign_in
-        self._inflight[email] = generation
         try:
             token = issue(email, self.deliver)
         except MailUnavailable as exc:
             self.record_for(action, email, exc.category, actor, generation=generation)
             raise ToolError("Transactional email failed. Check the recent mail outcomes for details.") from None
-        finally:
-            self._inflight.pop(email, None)
         if token is None:
             self.record_for(action, email, "account_state_conflict", actor, generation=generation)
             raise ToolError("An invitation needs an address without an account; a sign-in link needs an account.")
