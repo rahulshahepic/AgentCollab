@@ -2,41 +2,77 @@ name: Merge gate
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
 
 permissions:
+  checks: write
   pull-requests: read
+  issues: read
 
 jobs:
   merge-gate:
     name: merge-gate
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request != null
     runs-on: ubuntu-latest
     steps:
-      - name: Require recorded review clearance for this exact head
+      - name: Evaluate signed review clearance and publish the head check
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_HMAC_KEY: ${{ secrets.AGENTCOLLAB_REVIEW_HMAC_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
-               -H "Accept: application/vnd.github+json" \
-               "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
-               > /tmp/comments.json
-          MARKER="agentcollab-pr-review:${PR_NUMBER}:${HEAD_SHA}:verdict" python3 - <<'PY'
-          import json, os, re, sys
-          marker = os.environ["MARKER"]
-          comments = json.load(open("/tmp/comments.json"))
-          ok = any(
-              marker in (c.get("body") or "")
-              and re.search(r"cleared for staging merge", c["body"], re.I)
-              for c in comments
-          )
-          if ok:
-              print("Independent review clearance is recorded for this head.")
-          else:
-              print("::error::No independent review clearance is recorded for this exact head. "
-                    "Merging is blocked until the review flow clears it.")
-          sys.exit(0 if ok else 1)
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, re, sys, urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          key = os.environ.get("REVIEW_HMAC_KEY", "")
+          pr = str(os.environ["PR_NUMBER"])
+
+          def api(path, method="GET", payload=None):
+              req = urllib.request.Request(
+                  f"https://api.github.com{path}",
+                  method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"Authorization": f"Bearer {token}",
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req) as r:
+                  return json.load(r)
+
+          head = api(f"/repos/{repo}/pulls/{pr}")["head"]["sha"]
+
+          verdict_re = re.compile(
+              r"<!-- agentcollab-review-verdict pr=(\d+) sha=([0-9a-f]{40}) "
+              r"verdict=(cleared|changes) sig=([0-9a-f]{64}) -->")
+
+          last_verdict = None
+          if key:
+              comments = api(f"/repos/{repo}/issues/{pr}/comments?per_page=100")
+              for c in comments:
+                  m = verdict_re.search(c.get("body") or "")
+                  if not m:
+                      continue
+                  vpr, vsha, verdict, sig = m.groups()
+                  if vpr != pr or vsha != head:
+                      continue
+                  msg = f"agentcollab-review:{vpr}:{vsha}:{verdict}".encode()
+                  expect = hmac.new(key.encode(), msg, hashlib.sha256).hexdigest()
+                  if hmac.compare_digest(expect, sig):
+                      last_verdict = verdict
+
+          cleared = last_verdict == "cleared"
+          summary = ("Signed independent review clearance found for this head."
+                     if cleared else
+                     "No signed independent review clearance for this exact head.")
+          api("/repos/" + repo + "/check-runs", method="POST", payload={
+              "name": "merge-gate",
+              "head_sha": head,
+              "status": "completed",
+              "conclusion": "success" if cleared else "failure",
+              "output": {"title": "Merge gate", "summary": summary}})
+          print(summary)
           PY
