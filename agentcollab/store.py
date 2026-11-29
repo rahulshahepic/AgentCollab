@@ -459,22 +459,29 @@ class Store:
                 ORDER BY coalesce(r.created, m.created) DESC, m.id DESC LIMIT ?
                 """, params)]
 
-    def health(self):
-        """Deep health (#48): the database must answer, and the delivery
-        worker must have reported a success recently when it has ever
-        reported one. A worker that has never reported is 'unknown',
-        not a failure: it may simply not have started yet."""
+    def health(self, *, worker_enabled=True, started_at=None):
+        """Deep health (#48): the database must answer. Worker liveness
+        uses the same enabled condition as the app lifespan: a disabled
+        worker (no event key, or discovery-only) is reported as disabled
+        and never fails the probe. An enabled worker gets a bounded
+        startup grace period, after which it must show a recent success
+        heartbeat or the probe reports it stale."""
         try:
             with self.session() as db:
                 db.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
                 worker = db.execute("SELECT last_success_at FROM delivery_worker_status "
                                     "WHERE id = 1").fetchone()
         except sqlite3.Error:
-            return {"status": "error", "database": "error", "worker": "unknown"}
+            return {"status": "error", "database": "error",
+                    "worker": "unknown" if worker_enabled else "disabled"}
+        if not worker_enabled:
+            return {"status": "ok", "database": "ok", "worker": "disabled"}
+        now = int(time())
         if worker and worker["last_success_at"]:
-            fresh = int(time()) - worker["last_success_at"] <= 300
-            worker_state = "ok" if fresh else "stale"
+            worker_state = "ok" if now - worker["last_success_at"] <= 300 else "stale"
+        elif started_at is not None and now - started_at <= 300:
+            worker_state = "starting"
         else:
-            worker_state = "unknown"
+            worker_state = "stale"
         return {"status": "ok" if worker_state != "stale" else "degraded",
                 "database": "ok", "worker": worker_state}

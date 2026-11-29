@@ -927,8 +927,11 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def connector_robots(request: Request):
         return robots_txt()
 
+    worker_enabled = bool(events and not events.discovery_only)
+    app_started = time()
+
     def health(request: Request):
-        result = store.health()
+        result = store.health(worker_enabled=worker_enabled, started_at=app_started)
         return JSONResponse(result, status_code=200 if result["status"] == "ok" else 503)
 
     allowed_hosts = [staging.host, RAILWAY_HEALTH_HOST] if staging else ["localhost", "127.0.0.1"]

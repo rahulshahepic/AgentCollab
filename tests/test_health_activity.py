@@ -1,9 +1,11 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 from unittest.mock import patch
 
+from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
 
 from agentcollab.app import RAILWAY_HEALTH_HOST, create_app
@@ -18,46 +20,67 @@ class HealthTests(unittest.TestCase):
         self.store = Store(Path(directory) / "health.sqlite3")
 
     def test_worker_states(self):
-        self.assertEqual(self.store.health(),
-                         {"status": "ok", "database": "ok", "worker": "unknown"})
+        now = int(time())
+        # Enabled, just started, never reported: inside the grace period.
+        starting = self.store.health(started_at=now)
+        self.assertEqual(starting, {"status": "ok", "database": "ok", "worker": "starting"})
+        # Enabled, started long ago, never reported: stale, not silent 200s.
+        silent = self.store.health(started_at=now - 1000)
+        self.assertEqual(silent["status"], "degraded")
+        self.assertEqual(silent["worker"], "stale")
         self.store.note_worker_success()
         self.assertEqual(self.store.health()["worker"], "ok")
         with self.store.session(write=True) as db:
             db.execute("UPDATE delivery_worker_status SET last_success_at = ?",
-                       (int(time()) - 1000,))
+                       (now - 1000,))
         degraded = self.store.health()
         self.assertEqual(degraded["status"], "degraded")
         self.assertEqual(degraded["worker"], "stale")
+        # The same old heartbeat is fine when the worker is disabled.
+        disabled = self.store.health(worker_enabled=False)
+        self.assertEqual(disabled, {"status": "ok", "database": "ok", "worker": "disabled"})
 
-    def test_health_endpoint_reports_degraded_as_503(self):
+    def test_health_endpoint_worker_modes(self):
         origin = "https://health.example.test"
         directory = self.enterContext(TemporaryDirectory())
-        config = staging_config(origin, directory, pilot_emails=())
-        app = create_app(config.database, 3000, staging=config)
+        config = staging_config(origin, directory, pilot_emails=(),
+                                event_key=Fernet.generate_key().decode())
         store = Store(config.database)
         store.note_worker_success()
+        app = create_app(config.database, 3000, staging=config)
         with TestClient(app, base_url=origin, follow_redirects=False) as client:
             healthy = client.get("/health", headers={"Host": RAILWAY_HEALTH_HOST})
             self.assertEqual(healthy.status_code, 200)
             self.assertEqual(healthy.json()["worker"], "ok")
-            with store.session(write=True) as db:
-                db.execute("UPDATE delivery_worker_status SET last_success_at = ?",
-                           (int(time()) - 1000,))
-            stale = client.get("/health", headers={"Host": RAILWAY_HEALTH_HOST})
-            self.assertEqual(stale.status_code, 503)
-            self.assertEqual(stale.json()["status"], "degraded")
+        # Discovery-only: no worker runs, an old heartbeat must not fail probes.
+        directory = self.enterContext(TemporaryDirectory())
+        config = staging_config(origin, directory, pilot_emails=(),
+                                event_key=Fernet.generate_key().decode(),
+                                event_discovery_only=True)
+        store = Store(config.database)
+        store.note_worker_success()
+        with store.session(write=True) as db:
+            db.execute("UPDATE delivery_worker_status SET last_success_at = ?",
+                       (int(time()) - 1000,))
+        app = create_app(config.database, 3000, staging=config)
+        with TestClient(app, base_url=origin, follow_redirects=False) as client:
+            disabled = client.get("/health", headers={"Host": RAILWAY_HEALTH_HOST})
+            self.assertEqual(disabled.status_code, 200)
+            self.assertEqual(disabled.json()["worker"], "disabled")
 
 
 class ActivityPagingTests(unittest.TestCase):
     def seed(self, store, count=55):
         sender = store.add_agent(STAGING_WORKSPACE, "Pager sender")
         recipient = store.add_agent(STAGING_WORKSPACE, "Pager recipient")
+        now = datetime.now(timezone.utc)
         with store.session(write=True) as db:
             for index in range(count):
+                created = (now - timedelta(seconds=count - index)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 db.execute("INSERT INTO messages (id, workspace, sender, recipient, body, created) "
                            "VALUES (?, ?, ?, ?, ?, ?)",
                            (f"msg-{index:02d}", STAGING_WORKSPACE, sender, recipient,
-                            f"body-{index:02d}", f"2026-11-29T10:00:{index:02d}.000Z"))
+                            f"body-{index:02d}", created))
         return sender, recipient
 
     def test_store_pages_without_overlap(self):
