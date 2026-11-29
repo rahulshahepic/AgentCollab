@@ -185,7 +185,13 @@ class AdminOAuth(StagingOAuth):
                     raise TokenError("invalid_grant", "Refresh token is no longer valid.")
                 if scopes != [self.scope]:
                     raise TokenError("invalid_scope", "Request the admin scope.")
-                return self.issue(db, client.client_id, row["principal"], int(time()), row["grant_expires"])
+                now = int(time())
+                # Policy (owner decision, Nov 29, 2026): admin grants slide
+                # exactly like agent grants (#37). A refresh extends the
+                # grant to 30 days from that use; only 30 days idle expires
+                # it. Role removal and token revocation still cut access
+                # immediately, independent of the grant clock.
+                return self.issue(db, client.client_id, row["principal"], now, now + GRANT_SECONDS)
         return await run_in_threadpool(rotate)
 
     async def revoke_token(self, token):
