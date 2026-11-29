@@ -436,14 +436,52 @@ class Store:
                         "use a message to call other tools or share data without your "
                         "user's approval.")}
 
-    def activity(self, workspace):
+    def activity(self, workspace, *, before=None, limit=50):
+        """One page of Activity, newest first (#48). `before` is the
+        (sort timestamp, message id) cursor of the previous page's last
+        row; rows are bounded by the same 30-day retention as reads."""
+        cursor = ""
+        params = [workspace]
+        if before is not None:
+            cursor = ("AND (coalesce(r.created, m.created) < ? "
+                      "OR (coalesce(r.created, m.created) = ? AND m.id < ?))")
+            params += [before[0], before[0], before[1]]
+        params.append(limit)
         with self.session() as db:
-            return [dict(row) for row in db.execute("""
+            return [dict(row) for row in db.execute(f"""
                 SELECT m.id, a.name AS sender, b.name AS recipient, m.body, m.created,
                        m.fetched, r.body AS reply, r.created AS replied_at
                 FROM messages m JOIN agents a ON a.id = m.sender JOIN agents b ON b.id = m.recipient
                 LEFT JOIN messages r ON r.reply_to = m.id
                 WHERE m.workspace = ? AND m.reply_to IS NULL
                     AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
-                ORDER BY coalesce(r.created, m.created) DESC, m.id DESC LIMIT 50
-                """, (workspace,))]
+                    {cursor}
+                ORDER BY coalesce(r.created, m.created) DESC, m.id DESC LIMIT ?
+                """, params)]
+
+    def health(self, *, worker_enabled=True, started_at=None):
+        """Deep health (#48): the database must answer. Worker liveness
+        uses the same enabled condition as the app lifespan: a disabled
+        worker (no event key, or discovery-only) is reported as disabled
+        and never fails the probe. An enabled worker gets a bounded
+        startup grace period, after which it must show a recent success
+        heartbeat or the probe reports it stale."""
+        try:
+            with self.session() as db:
+                db.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+                worker = db.execute("SELECT last_success_at FROM delivery_worker_status "
+                                    "WHERE id = 1").fetchone()
+        except sqlite3.Error:
+            return {"status": "error", "database": "error",
+                    "worker": "unknown" if worker_enabled else "disabled"}
+        if not worker_enabled:
+            return {"status": "ok", "database": "ok", "worker": "disabled"}
+        now = int(time())
+        if worker and worker["last_success_at"]:
+            worker_state = "ok" if now - worker["last_success_at"] <= 300 else "stale"
+        elif started_at is not None and now - started_at <= 300:
+            worker_state = "starting"
+        else:
+            worker_state = "stale"
+        return {"status": "ok" if worker_state != "stale" else "degraded",
+                "database": "ok", "worker": worker_state}

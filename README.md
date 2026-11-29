@@ -149,6 +149,14 @@ can remove any allowlisted pilot account with `remove_pilot_account` by
 repeating the address as an explicit confirmation; `remove_test_account`
 remains the shortcut for designated test accounts.
 
+`/health` is a deep check: it verifies the database answers and reports the
+delivery worker's liveness from its recorded successes, answering 503 when
+the database fails or an enabled worker goes stale past its startup grace
+period; a disabled worker (no event key, or discovery-only) never fails the
+probe. Activity shows the latest
+50 messages with a Load older link that pages back through the full 30-day
+retention window.
+
 Retention and backups: message content is physically deleted 30 days after
 creation, not just hidden from reads. The purge runs at startup and daily on a
 schedule owned by the app itself, whether or not event delivery is configured;

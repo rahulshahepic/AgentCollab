@@ -9,7 +9,7 @@ from html import escape
 from logging import getLogger
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, quote, urlencode
 from uuid import NAMESPACE_URL, uuid5
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -247,9 +247,10 @@ def google_button(href, label):
     return f'<a class="button google" href="{escape(href)}">{GOOGLE_MARK}<span>{label}</span></a>'
 
 
-def activity_page(store, workspace):
-    transactions = store.activity(workspace)
-    if not transactions:
+def activity_page(store, workspace, before=None):
+    fetched = store.activity(workspace, before=before, limit=51)
+    transactions = fetched[:50]
+    if not transactions and before is None:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
                     '<a class="button" href="/agents#name">Add an agent</a></div>')
     rows = []
@@ -265,7 +266,12 @@ def activity_page(store, workspace):
 <span class="status">{state}</span></span><span class="preview">{escape(row['body'][:140])}</span>
 <time datetime="{timestamp}">{timestamp[:16].replace('T', ' ')} UTC</time></summary>
 <div class="transaction-detail">{detail}</div></details>""")
-    return page("Activity", '<section aria-label="Recent messages">' + "".join(rows) + '</section>')
+    older = ""
+    if len(fetched) > 50:
+        last = transactions[-1]
+        cursor = f"{last['replied_at'] or last['created']}|{last['id']}"
+        older = f'<p><a class="button secondary" href="/?before={quote(cursor, safe="")}">Load older messages</a></p>'
+    return page("Activity", '<section aria-label="Recent messages">' + "".join(rows) + '</section>' + older)
 
 
 def agents_page(store, workspace, *, error=None, events=None):
@@ -415,7 +421,10 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return bool(principal and roles and await run_in_threadpool(roles.allows, principal))
 
     async def activity(request: Request):
-        return await run_in_threadpool(activity_page, store, workspace(request))
+        raw = request.query_params.get("before", "")
+        stamp, separator, message_id = raw.partition("|")
+        before = (stamp, message_id) if separator and stamp and message_id else None
+        return await run_in_threadpool(activity_page, store, workspace(request), before)
 
     def settings_page(current, admin, *, error=None):
         email = pilot.email_for_workspace(current) or ""
@@ -918,8 +927,12 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def connector_robots(request: Request):
         return robots_txt()
 
+    worker_enabled = bool(events and not events.discovery_only)
+    app_started = time()
+
     def health(request: Request):
-        return JSONResponse({"status": "ok"})
+        result = store.health(worker_enabled=worker_enabled, started_at=app_started)
+        return JSONResponse(result, status_code=200 if result["status"] == "ok" else 503)
 
     allowed_hosts = [staging.host, RAILWAY_HEALTH_HOST] if staging else ["localhost", "127.0.0.1"]
     basic_resolvers = {}
