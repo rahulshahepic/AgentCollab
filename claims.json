@@ -1,12 +1,12 @@
 {
   "version": 1,
   "claims": {
-    "37": {
+    "43": {
       "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-grant-expiry-20261129",
+      "batch": "colombo-retention-deletion-20261129",
       "mode": "manual",
-      "branch": "claude/grant-expiry",
-      "pr": 64,
+      "branch": "claude/retention-deletion",
+      "pr": null,
       "expires_at": null
     }
   }
