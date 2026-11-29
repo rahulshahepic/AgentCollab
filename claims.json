@@ -1,13 +1,4 @@
 {
   "version": 1,
-  "claims": {
-    "48": {
-      "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-health-activity-20261129",
-      "mode": "manual",
-      "branch": "claude/health-activity",
-      "pr": 68,
-      "expires_at": null
-    }
-  }
+  "claims": {}
 }
