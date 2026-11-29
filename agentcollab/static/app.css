@@ -91,7 +91,8 @@ summary strong { overflow-wrap: anywhere; }
 .method { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap;
           padding: .75rem 0; border-top: 1px solid var(--line); }
 .method:first-of-type { border-top: 0; padding-top: 0; }
-.method > div { flex: 1 1 14rem; }
+.method > div { flex: 1 1 14rem; min-width: 0; }
+.card, .card strong, .card .quiet { overflow-wrap: anywhere; }
 .method strong { display: block; }
 .badge { display: inline-block; padding: .2rem .6rem; border-radius: 999px; background: var(--accent-soft);
          color: var(--accent); font-size: .8rem; font-weight: 650; }
