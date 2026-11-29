@@ -64,6 +64,14 @@
         "blocker": "A live phone sign-in is still required for both the staging admin and a pilot user, with each reaching their inbox. This run has no authorized sessions or inbox access for those accounts.",
         "checkpoint": "https://github.com/rahulshahepic/AgentCollab/issues/53#issuecomment-7247355237"
       }
+    },
+    "57": {
+      "owner": "colombo-muse-merge-gate-20261128",
+      "batch": "issue-57-merge-gate",
+      "mode": "manual",
+      "branch": "claude/merge-gate",
+      "pr": null,
+      "expires_at": null
     }
   }
 }
