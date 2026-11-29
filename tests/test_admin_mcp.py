@@ -9,8 +9,10 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
+from agentcollab.admin_mcp import PilotOperations
 from agentcollab.app import create_app
 from agentcollab.pilot_accounts import PilotAccounts
+from agentcollab.rate_limits import RequestLimits
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
 from tests.support import ADMIN_EMAIL, accept_invite, sign_in, staging_config
@@ -85,6 +87,36 @@ class AdminMCPTests(unittest.TestCase):
                        if row["action"] == "send_sign_in_link"]
             self.assertTrue(actions)
             self.assertTrue(all(row["target"] == "deleted-account" for row in actions))
+
+    def test_send_racing_deletion_keeps_history_redacted(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "race.sqlite3")
+        email = "racer@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class RacingMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                # The account is deleted while this delivery is in flight;
+                # the writes that follow must not restore the address.
+                pilot.delete_account(address)
+
+        operations = PilotOperations(pilot, RacingMail(), RequestLimits(store), ())
+        with self.assertRaises(ToolError):
+            operations.send_code(email, "signin", actor="staging-operator")
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            targets = [row[0] for row in db.execute("SELECT target FROM pilot_admin_audit")]
+        self.assertTrue(targets)
+        self.assertNotIn(email, targets)
+        # Fresh invitations to the address still work afterwards.
+        fresh = PilotOperations(pilot, RacingMail(), RequestLimits(store), ())
+        self.assertEqual(fresh.send_code(email, "invite", actor="staging-operator")["status"], "sent")
 
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"

@@ -104,7 +104,20 @@ class PilotOperations:
         with self.store.session(write=True) as db:
             self.audit(db, action, target, outcome, actor)
 
+    def history_target(self, email):
+        """The target retained diagnostics may use for an address, or None.
+
+        Once an account is deleted, writes from operations that were already
+        in flight must not restore the plaintext address to mail outcomes or
+        audit targets. Suppression lasts until the address enrolls again.
+        """
+        if self.pilot.deletion_recorded(email) and not self.pilot.account_exists(email):
+            return None
+        return email
+
     def mail_status(self, email, purpose, status):
+        if self.history_target(email) is None:
+            return
         with self.store.session(write=True) as db:
             now = int(time())
             db.execute("DELETE FROM pilot_mail_status WHERE updated < ?", (now - DIAGNOSTIC_RETENTION,))
@@ -139,18 +152,18 @@ class PilotOperations:
         path = "/pilot/invitations" if purpose == "invite" else "/login"
         retry = self.limits.consume(path + "/email", digest(email), 1, 6)
         if retry:
-            self.record(action, email, "rate_limited", actor)
+            self.record(action, self.history_target(email) or "deleted-account", "rate_limited", actor)
             raise ToolError(f"Try again in {retry} seconds.")
         issue = self.pilot.issue_invite if purpose == "invite" else self.pilot.issue_sign_in
         try:
             token = issue(email, self.deliver)
         except MailUnavailable as exc:
-            self.record(action, email, exc.category, actor)
+            self.record(action, self.history_target(email) or "deleted-account", exc.category, actor)
             raise ToolError("Transactional email failed. Check the recent mail outcomes for details.") from None
         if token is None:
-            self.record(action, email, "account_state_conflict", actor)
+            self.record(action, self.history_target(email) or "deleted-account", "account_state_conflict", actor)
             raise ToolError("An invitation needs an address without an account; a sign-in link needs an account.")
-        self.record(action, email, "sent", actor)
+        self.record(action, self.history_target(email) or "deleted-account", "sent", actor)
         return {"email": email, "purpose": purpose, "status": "sent"}
 
     def remove_account(self, email, actor=None):
