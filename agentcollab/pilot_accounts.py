@@ -274,6 +274,22 @@ class PilotAccounts:
             return db.execute("SELECT 1 FROM account_deletions WHERE email_digest = ?",
                               (digest(email.strip().lower()),)).fetchone() is not None
 
+    @staticmethod
+    def deletion_state_db(db, email):
+        """The (workspace, deleted_at) pair identifying an address's current
+        lifecycle, read on an open connection so a caller inside a write
+        transaction decides atomically with its insert (#43)."""
+        account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
+                             (email,)).fetchone()
+        tombstone = db.execute("SELECT deleted_at FROM account_deletions WHERE email_digest = ?",
+                               (digest(email),)).fetchone()
+        return (account["workspace"] if account else None,
+                tombstone["deleted_at"] if tombstone else None)
+
+    def deletion_state(self, email):
+        with self.store.session() as db:
+            return self.deletion_state_db(db, email.strip().lower())
+
     def redeem(self, token, purpose):
         """Spend an invitation or sign-in code; returns a new session token or None."""
         redeemed = self.redeem_with_target(token, purpose)

@@ -118,6 +118,39 @@ class AdminMCPTests(unittest.TestCase):
         fresh = PilotOperations(pilot, RacingMail(), RequestLimits(store), ())
         self.assertEqual(fresh.send_code(email, "invite", actor="staging-operator")["status"], "sent")
 
+    def test_stale_generation_writes_stay_redacted_after_reenrollment(self):
+        directory = self.enterContext(TemporaryDirectory())
+        store = Store(Path(directory) / "generation.sqlite3")
+        email = "returning@example.test"
+        pilot = PilotAccounts(store, (email,), ADMIN_EMAIL)
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+
+        class QuietMail:
+            sender_address = "accounts@notify.aigent-collab.com"
+
+            def send_link(self, address, purpose, token, *, sender_address=None):
+                return None
+
+        operations = PilotOperations(pilot, QuietMail(), RequestLimits(store), ())
+        generation = pilot.deletion_state(email)
+        self.assertTrue(pilot.delete_account(email))
+        self.assertIsNotNone(pilot.redeem(pilot.issue_invite(email), "invite"))
+        # The address is enrolled again, but writes from the old lifecycle
+        # are stale: the mail outcome is dropped and the audit target redacted.
+        operations.mail_status(email, "signin", "accepted_by_provider", generation=generation)
+        operations.record_for("send_sign_in_link", email, "sent", "staging-operator",
+                              generation=generation)
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 0)
+            targets = [row[0] for row in db.execute("SELECT target FROM pilot_admin_audit")]
+        self.assertEqual(targets, ["deleted-account"])
+        # Writes under the current lifecycle land normally.
+        operations.mail_status(email, "signin", "accepted_by_provider")
+        with store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
+                                        "WHERE email = ?", (email,)).fetchone()[0], 1)
+
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"
         with self.client() as client, patch("agentcollab.pilot_mail.HTTPSConnection") as https:
