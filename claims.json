@@ -6,7 +6,7 @@
       "batch": "colombo-pause-delivery-health-20261129",
       "mode": "manual",
       "branch": "claude/pause-delivery-health",
-      "pr": null,
+      "pr": 67,
       "expires_at": null
     },
     "45": {
@@ -14,7 +14,7 @@
       "batch": "colombo-pause-delivery-health-20261129",
       "mode": "manual",
       "branch": "claude/pause-delivery-health",
-      "pr": null,
+      "pr": 67,
       "expires_at": null
     }
   }
