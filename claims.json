@@ -6,7 +6,7 @@
       "batch": "colombo-health-activity-20261129",
       "mode": "manual",
       "branch": "claude/health-activity",
-      "pr": null,
+      "pr": 68,
       "expires_at": null
     }
   }
