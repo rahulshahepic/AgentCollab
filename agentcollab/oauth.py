@@ -2,10 +2,11 @@
 
 import json
 import re
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+from base64 import b64decode, urlsafe_b64decode, urlsafe_b64encode
 from hmac import compare_digest, digest as hmac_digest
 from secrets import token_bytes, token_urlsafe
 from time import time
+from urllib.parse import parse_qsl, quote_plus, unquote
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -31,6 +32,10 @@ GRANT_SECONDS = 30 * 24 * 60 * 60
 # retry with the token it already spent. For this long after rotation that
 # retry returns the same replacement pair; later reuse fails.
 REFRESH_GRACE_SECONDS = 60
+# The staging boundary rejects token requests over 8 KiB. This middleware
+# sits in front of it, so it enforces the same limit while reading instead
+# of buffering an unbounded body first.
+MAX_FORM_BODY_BYTES = 8192
 CHATGPT_REDIRECT = re.compile(
     r"https://chatgpt\.com/(?:connector_platform_oauth_redirect|connector/oauth/[A-Za-z0-9_-]{1,128})"
 )
@@ -39,6 +44,129 @@ EXACT_REDIRECT_PROVIDERS = {
     "https://agent.meta.ai/api/hatch/oauth/callback": "muse",
     "https://claude.ai/api/mcp/auth_callback": "claude",
 }
+
+
+class BasicClientIdMiddleware:
+    """Copy Basic-auth credentials into the form for the SDK OAuth handlers.
+
+    The MCP SDK's client authenticator requires client_id in the form body
+    and raises "Missing client_id" before it reads the Authorization header,
+    and its token and revocation request models require both client_id and
+    client_secret as form fields. A client_secret_basic client follows
+    RFC 6749 section 2.3.1 and sends both only in that header, so it could
+    never exchange a code, refresh or revoke. For the token and revocation
+    paths, copy each credential from a well-formed Basic header into the
+    form when the body carries none. Authentication is unchanged: the SDK
+    still verifies the secret against the registered client.
+
+    Normalization is restricted to the client the request names. The
+    resolver for a path returns the client that path's issuer registered,
+    and credentials are copied only when that client registered
+    client_secret_basic, so a client registered for another method is
+    never translated into it. The SDK also reads a Basic header natively
+    once a form client_id names the client, so a header the middleware
+    cannot normalize, because the client registered another method, is
+    unknown, or its credentials conflict with the body's, is refused with
+    invalid_client instead of being passed through.
+
+    The body is read only up to the staging boundary's 8 KiB token-request
+    limit: a request past the limit is refused with 413 as soon as the
+    limit is crossed, without reading or parsing the rest.
+    """
+
+    def __init__(self, app, paths, resolvers=None):
+        self.app = app
+        self.paths = frozenset(paths)
+        self.resolvers = resolvers or {}
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] not in self.paths
+                or not self._form_content(scope)):
+            await self.app(scope, receive, send)
+            return
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                await self.app(scope, self._replay(message), send)
+                return
+            body += message.get("body", b"")
+            if len(body) > MAX_FORM_BODY_BYTES:
+                payload = b"Request too large"
+                await send({"type": "http.response.start", "status": 413, "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(payload)).encode()),
+                ]})
+                await send({"type": "http.response.body", "body": payload})
+                return
+            if not message.get("more_body"):
+                break
+        credentials = self._header_credentials(scope, body)
+        if credentials is None:
+            payload = b'{"error": "invalid_client"}'
+            await send({"type": "http.response.start", "status": 401, "headers": [
+                (b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode()),
+            ]})
+            await send({"type": "http.response.body", "body": payload})
+            return
+        if credentials:
+            additions = b"&".join(
+                name.encode() + b"=" + quote_plus(value).encode() for name, value in credentials.items()
+            )
+            body += (b"&" if body else b"") + additions
+            scope = {**scope, "headers": [
+                (name, value) for name, value in scope["headers"] if name != b"content-length"
+            ] + [(b"content-length", str(len(body)).encode())]}
+        await self.app(scope, self._replay({"type": "http.request", "body": body}), send)
+
+    @staticmethod
+    def _replay(message):
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b""}
+            sent = True
+            return message
+
+        return receive
+
+    @staticmethod
+    def _form_content(scope):
+        headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
+        return headers.get("content-type", "").startswith("application/x-www-form-urlencoded")
+
+    def _header_credentials(self, scope, body):
+        form = {}
+        for name, value in parse_qsl(body.decode("utf-8", "replace")):
+            form.setdefault(name, value)
+        headers = {name: value for name, value in scope["headers"]}
+        authorization = headers.get(b"authorization", b"").decode("latin-1")
+        if authorization[:6].lower() != "basic ":
+            return {}
+        try:
+            decoded = b64decode(authorization[6:], validate=True).decode("utf-8")
+        except ValueError:
+            return {}
+        client_id, separator, client_secret = decoded.partition(":")
+        if not separator:
+            return {}
+        header = {"client_id": unquote(client_id), "client_secret": unquote(client_secret)}
+        for name in ("client_id", "client_secret"):
+            if form.get(name) and header[name] and form[name] != header[name]:
+                return None
+        effective_id = form.get("client_id") or header["client_id"]
+        if not effective_id:
+            return {}
+        resolver = self.resolvers.get(scope["path"])
+        if resolver is not None:
+            client = resolver(effective_id)
+            if client is None or client.token_endpoint_auth_method != "client_secret_basic":
+                return None
+        return {name: header[name] for name in ("client_id", "client_secret")
+                if not form.get(name) and header[name]}
 
 
 def redirect_provider(uri):

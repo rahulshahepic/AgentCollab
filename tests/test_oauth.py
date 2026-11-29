@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -15,7 +16,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
 from agentcollab.events import EVENT, MAX_ATTEMPTS, InboxEvents, retry_delay
-from agentcollab.oauth import REFRESH_GRACE_SECONDS, StagingOAuth
+from agentcollab.oauth import MAX_FORM_BODY_BYTES, REFRESH_GRACE_SECONDS, BasicClientIdMiddleware, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
 
@@ -468,6 +469,135 @@ class StagingOAuthTests(unittest.TestCase):
         })
         self.assertEqual(revoke.status_code, 200, revoke.text)
         self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
+
+    def basic_header(self, client_id, secret):
+        # RFC 6749 section 2.3.1: each part is form-encoded before joining.
+        from urllib.parse import quote
+        encoded = base64.b64encode(f"{quote(client_id, safe='')}:{quote(secret, safe='')}".encode()).decode()
+        return {"Authorization": f"Basic {encoded}"}
+
+    def test_client_secret_basic_authenticates_with_header_only(self):
+        registration = self.client.post("/register", json={
+            "redirect_uris": [self.redirect], "token_endpoint_auth_method": "client_secret_basic",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        })
+        self.assertEqual(registration.status_code, 201, registration.text)
+        client_id = registration.json()["client_id"]
+        secret = registration.json()["client_secret"]
+        approved = self.consent(self.authorize(client_id).headers["location"])
+        code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # A basic client sends no client_id in the body. A wrong secret is
+        # refused and does not spend the code.
+        refused = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, "wrong"))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertEqual(response.status_code, 200, response.text)
+        tokens = response.json()
+        self.assertEqual(self.result(self.rpc(tokens["access_token"]))["identity"]["id"], self.agent)
+        refreshed = self.client.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "resource": self.resource,
+        }, headers=self.basic_header(client_id, secret))
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        rotated = refreshed.json()
+        revoke = self.client.post("/revoke", data={"token": rotated["refresh_token"]},
+                                  headers=self.basic_header(client_id, secret))
+        self.assertEqual(revoke.status_code, 200, revoke.text)
+        self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
+
+    def register_with_method(self, method):
+        registration = self.client.post("/register", json={
+            "redirect_uris": [self.redirect], "token_endpoint_auth_method": method,
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        })
+        self.assertEqual(registration.status_code, 201, registration.text)
+        return registration.json()
+
+    def approved_code(self, client_id):
+        approved = self.consent(self.authorize(client_id).headers["location"])
+        return parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+
+    def test_client_secret_post_client_cannot_authenticate_with_basic(self):
+        client = self.register_with_method("client_secret_post")
+        client_id, secret = client["client_id"], client["client_secret"]
+        code = self.approved_code(client_id)
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # The client registered for form credentials. A Basic header must not
+        # be translated into them, and the refused attempt must not spend the code.
+        refused = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        # Naming the client in the body must not let the header authenticate
+        # it either: the registered method governs, not the transport.
+        refused = self.client.post("/token", data=exchange | {"client_id": client_id},
+                                   headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange | {"client_id": client_id, "client_secret": secret})
+        self.assertEqual(response.status_code, 200, response.text)
+        tokens = response.json()
+        # Revocation is bound by the same registered method.
+        refused_revoke = self.client.post("/revoke", data={"token": tokens["refresh_token"]},
+                                          headers=self.basic_header(client_id, secret))
+        self.assertIn(refused_revoke.status_code, (400, 401), refused_revoke.text)
+        self.assertEqual(self.rpc(tokens["access_token"]).status_code, 200)
+        revoke = self.client.post("/revoke", data={
+            "client_id": client_id, "client_secret": secret, "token": tokens["refresh_token"],
+        })
+        self.assertEqual(revoke.status_code, 200, revoke.text)
+        self.assertEqual(self.rpc(tokens["access_token"]).status_code, 401)
+
+    def test_conflicting_basic_and_form_credentials_are_not_normalized(self):
+        client = self.register_with_method("client_secret_basic")
+        client_id, secret = client["client_id"], client["client_secret"]
+        code = self.approved_code(client_id)
+        exchange = {
+            "grant_type": "authorization_code", "redirect_uri": self.redirect,
+            "code": code, "code_verifier": self.verifier, "resource": self.resource,
+        }
+        # The body names the client but carries the wrong secret. The correct
+        # secret in the header must not override the conflicting body value.
+        refused = self.client.post("/token", data=exchange | {
+            "client_id": client_id, "client_secret": "wrong",
+        }, headers=self.basic_header(client_id, secret))
+        self.assertIn(refused.status_code, (400, 401), refused.text)
+        response = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_oversized_token_request_is_rejected_with_413(self):
+        response = self.client.post("/token", data={
+            "grant_type": "authorization_code", "resource": self.resource, "pad": "x" * 9000,
+        })
+        self.assertEqual(response.status_code, 413, response.text)
+
+    def test_basic_middleware_stops_reading_an_oversized_body(self):
+        async def downstream(scope, receive, send):
+            raise AssertionError("downstream must not run for an oversized body")
+
+        middleware = BasicClientIdMiddleware(downstream, paths={"/token"})
+        chunk = b"x" * (MAX_FORM_BODY_BYTES // 2 + 1)
+        calls = 0
+
+        async def receive():
+            nonlocal calls
+            calls += 1
+            return {"type": "http.request", "body": chunk, "more_body": True}
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/token",
+                 "headers": [(b"content-type", b"application/x-www-form-urlencoded")]}
+        asyncio.run(middleware(scope, receive, send))
+        # The second chunk crosses the limit; a third is never read.
+        self.assertEqual(calls, 2)
+        self.assertEqual(sent[0]["status"], 413)
 
     def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
         bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]
