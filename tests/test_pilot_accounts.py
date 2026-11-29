@@ -6,7 +6,7 @@ from unittest.mock import patch
 from agentcollab.admin_oauth import AdminRoles
 from agentcollab.pilot_accounts import INVITE_SECONDS, SIGN_IN_SECONDS, PilotAccounts
 from agentcollab.staging import STAGING_WORKSPACE
-from agentcollab.store import Store
+from agentcollab.store import Store, StoreError
 
 
 class PilotAccountTests(unittest.TestCase):
@@ -41,6 +41,29 @@ class PilotAccountTests(unittest.TestCase):
         for i, workspace in enumerate(workspaces):
             self.assertEqual([agent["name"] for agent in self.store.list_agents(workspace)],
                              [f"Synthetic agent {i}"])
+
+    def test_delete_account_purges_workspace_and_records_tombstone(self):
+        session = self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
+        workspace = self.accounts.workspace(session)
+        agent = self.store.add_agent(workspace, "Doomed agent")
+        peer = self.store.add_agent(workspace, "Doomed peer")
+        self.store.issue_token(workspace, "Doomed agent")
+        self.store.issue_token(workspace, "Doomed peer")
+        self.store.send(workspace, agent, peer, "A secret worth purging", "req-1")
+        self.assertTrue(self.accounts.delete_account(self.addresses[0]))
+        # Access is gone with the account, and so is every trace of content.
+        self.assertIsNone(self.accounts.workspace(session))
+        self.assertIsNone(self.accounts.workspace_for_email(self.addresses[0]))
+        self.assertEqual(self.store.list_agents(workspace), [])
+        with self.store.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE workspace = ?",
+                                        (workspace,)).fetchone()[0], 0)
+        self.assertTrue(self.accounts.deletion_recorded(self.addresses[0]))
+        self.assertFalse(self.accounts.delete_account(self.addresses[0]))
+        # The sole admin cannot delete until another admin exists.
+        with self.assertRaises(StoreError):
+            self.accounts.delete_account(self.admin)
+        self.assertTrue(self.accounts.account_exists(self.admin))
 
     def test_configured_admin_is_a_user_with_the_admin_role(self):
         self.assertEqual(self.accounts.account_state(self.admin), "account")

@@ -50,6 +50,9 @@ class PilotAccounts:
                 CREATE TABLE IF NOT EXISTS pilot_fixture_versions (
                     email TEXT PRIMARY KEY, version INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS account_deletions (
+                    email_digest TEXT PRIMARY KEY, deleted_at REAL NOT NULL
+                );
             """)
             # Password links and sessions from before unified sign-in stay dead.
             db.execute("DELETE FROM pilot_links WHERE purpose NOT IN ('invite', 'signin')")
@@ -205,6 +208,51 @@ class PilotAccounts:
         db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
         db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
         return True
+
+    def delete_account(self, email):
+        """Delete a pilot account at its owner's request (#43).
+
+        Access is revoked in the same transaction that purges the content:
+        sessions, links, agents, messages, grants, subscriptions and any
+        Google identity go, along with the admin role and its grants if the
+        account held one. A sole admin cannot delete until another admin
+        exists (AdminRoles.require_replacement raises). Only a digest of
+        the address is kept, in account_deletions, so a future restore can
+        reconcile the deletion instead of resurrecting the account.
+        """
+        email = email.strip().lower()
+        with self.store.session(write=True) as db:
+            account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?",
+                                 (email,)).fetchone()
+            if account is None:
+                return False
+            workspace = account["workspace"]
+            AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
+            AdminRoles.revoke(db, workspace, role=True)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'google_identities'").fetchone():
+                db.execute("DELETE FROM google_identities WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM event_outbox WHERE subscription_id IN "
+                       "(SELECT id FROM event_subscriptions WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?))", (workspace,))
+            db.execute("DELETE FROM event_subscriptions WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?)", (workspace,))
+            db.execute("DELETE FROM oauth_grants WHERE agent_id IN "
+                       "(SELECT id FROM agents WHERE workspace = ?)", (workspace,))
+            db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
+            db.execute("DELETE FROM pilot_links WHERE email = ?", (email,))
+            db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
+            db.execute("INSERT INTO account_deletions VALUES (?, ?)",
+                       (digest(email), time()))
+        return True
+
+    def deletion_recorded(self, email):
+        """True when a deletion tombstone exists for the address (#43)."""
+        with self.store.session() as db:
+            return db.execute("SELECT 1 FROM account_deletions WHERE email_digest = ?",
+                              (digest(email.strip().lower()),)).fetchone() is not None
 
     def redeem(self, token, purpose):
         """Spend an invitation or sign-in code; returns a new session token or None."""
