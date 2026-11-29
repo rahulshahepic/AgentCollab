@@ -2,6 +2,8 @@
 
 from asyncio import TaskGroup
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime, timezone
+from time import time
 from html import escape
 from logging import getLogger
 from pathlib import Path
@@ -113,7 +115,11 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def list_agents() -> dict[str, Any]:
-        """List the linked identity and other linked agents in its workspace."""
+        """List the linked identity and other linked agents in its workspace.
+
+        grant_expires is the epoch time when an agent's OAuth connection
+        expires if it stops refreshing (null for credential-only agents).
+        """
         workspace, agent_id = caller()
         agents = store.list_agents(workspace)
         return {
@@ -183,7 +189,8 @@ def invoke(action, *args, **kwargs):
 
 def public_agent(agent, events):
     return {"id": agent["id"], "name": agent["name"],
-            "push": events is not None and events.has_subscription(agent["id"])}
+            "push": events is not None and events.has_subscription(agent["id"]),
+            "grant_expires": agent.get("grant_expires")}
 
 
 def page(section, body, *, status=200, extra_headers=None, script="", show_navigation=True):
@@ -258,6 +265,12 @@ def agents_page(store, workspace, *, error=None, events=None):
 </form>'''
         provider = AGENT_PROVIDERS.get(agent["provider"], "")
         status = " · ".join(filter(None, (provider, label)))
+        if agent["oauth_linked"] and agent.get("grant_expires"):
+            expires = datetime.fromtimestamp(agent["grant_expires"], timezone.utc).strftime("%Y-%m-%d")
+            if agent["grant_expires"] - time() <= 7 * 24 * 60 * 60:
+                status += f" · Connection expires {expires}, reconnect soon"
+            else:
+                status += f" · Expires {expires}"
         rows.append(f"""<details class="agent"><summary><strong>{name}</strong><span class="status">{status}</span></summary>
 <div class="agent-detail"><form method="post" action="/agents/{agent_id}/rename">
 <label for="name-{agent_id}">Agent name</label><input id="name-{agent_id}" name="name" value="{name}" required maxlength="60">

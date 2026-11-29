@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
 from agentcollab.events import EVENT, MAX_ATTEMPTS, InboxEvents, retry_delay
-from agentcollab.oauth import MAX_FORM_BODY_BYTES, REFRESH_GRACE_SECONDS, BasicClientIdMiddleware, StagingOAuth
+from agentcollab.oauth import GRANT_SECONDS, MAX_FORM_BODY_BYTES, REFRESH_GRACE_SECONDS, BasicClientIdMiddleware, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
 
@@ -475,6 +475,62 @@ class StagingOAuthTests(unittest.TestCase):
         from urllib.parse import quote
         encoded = base64.b64encode(f"{quote(client_id, safe='')}:{quote(secret, safe='')}".encode()).decode()
         return {"Authorization": f"Basic {encoded}"}
+
+    def test_refresh_slides_the_grant_expiry(self):
+        client_id = self.register().json()["client_id"]
+        location = self.authorize(client_id).headers["location"]
+        approved = self.consent(location)
+        code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        tokens = self.exchange(client_id, code).json()
+
+        def grant_expires():
+            with self.store.session() as db:
+                return db.execute(
+                    "SELECT grant_expires FROM oauth_grants WHERE client_id = ?",
+                    (client_id,)).fetchone()[0]
+
+        original = grant_expires()
+        later = int(time()) + 20 * 24 * 60 * 60
+        with patch("agentcollab.oauth.time", return_value=later):
+            refreshed = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        # The grant slid to 30 days after the refresh, not the consent date,
+        # so an active agent never hits the old hard cap (#37).
+        self.assertGreater(grant_expires(), original)
+        self.assertAlmostEqual(grant_expires(), later + GRANT_SECONDS, delta=5)
+        identity = self.result(self.rpc(refreshed.json()["access_token"]))["identity"]
+        self.assertEqual(identity["grant_expires"], grant_expires())
+        agents_page = self.client.get("/agents", auth=self.owner)
+        self.assertIn("Expires", agents_page.text)
+
+    def test_grant_expires_after_thirty_idle_days(self):
+        client_id = self.register().json()["client_id"]
+        location = self.authorize(client_id).headers["location"]
+        approved = self.consent(location)
+        code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        tokens = self.exchange(client_id, code).json()
+
+        def grant_expires():
+            with self.store.session() as db:
+                return db.execute(
+                    "SELECT grant_expires FROM oauth_grants WHERE client_id = ?",
+                    (client_id,)).fetchone()[0]
+
+        original = grant_expires()
+        # A refresh just before the deadline succeeds and slides the grant.
+        with patch("agentcollab.oauth.time", return_value=original - 3600):
+            refreshed = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.assertAlmostEqual(grant_expires(), original - 3600 + GRANT_SECONDS, delta=5)
+        # Past the original 30-day cutoff the rotated token still works,
+        # because the grant slid; the old code hard-expired here (#37).
+        with patch("agentcollab.oauth.time", return_value=original + 5 * 24 * 60 * 60):
+            refreshed = self.refresh(client_id, refreshed.json()["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        # Left idle until the updated deadline, the grant is rejected.
+        with patch("agentcollab.oauth.time", return_value=grant_expires() + 1):
+            rejected = self.refresh(client_id, refreshed.json()["refresh_token"])
+        self.assertEqual(rejected.status_code, 400)
 
     def test_client_secret_basic_authenticates_with_header_only(self):
         registration = self.client.post("/register", json={
