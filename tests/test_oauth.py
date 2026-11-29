@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -15,7 +16,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
 from agentcollab.events import EVENT, MAX_ATTEMPTS, InboxEvents, retry_delay
-from agentcollab.oauth import REFRESH_GRACE_SECONDS, StagingOAuth
+from agentcollab.oauth import MAX_FORM_BODY_BYTES, REFRESH_GRACE_SECONDS, BasicClientIdMiddleware, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
 
@@ -566,6 +567,37 @@ class StagingOAuthTests(unittest.TestCase):
         self.assertIn(refused.status_code, (400, 401), refused.text)
         response = self.client.post("/token", data=exchange, headers=self.basic_header(client_id, secret))
         self.assertEqual(response.status_code, 200, response.text)
+
+    def test_oversized_token_request_is_rejected_with_413(self):
+        response = self.client.post("/token", data={
+            "grant_type": "authorization_code", "resource": self.resource, "pad": "x" * 9000,
+        })
+        self.assertEqual(response.status_code, 413, response.text)
+
+    def test_basic_middleware_stops_reading_an_oversized_body(self):
+        async def downstream(scope, receive, send):
+            raise AssertionError("downstream must not run for an oversized body")
+
+        middleware = BasicClientIdMiddleware(downstream, paths={"/token"})
+        chunk = b"x" * (MAX_FORM_BODY_BYTES // 2 + 1)
+        calls = 0
+
+        async def receive():
+            nonlocal calls
+            calls += 1
+            return {"type": "http.request", "body": chunk, "more_body": True}
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/token",
+                 "headers": [(b"content-type", b"application/x-www-form-urlencoded")]}
+        asyncio.run(middleware(scope, receive, send))
+        # The second chunk crosses the limit; a third is never read.
+        self.assertEqual(calls, 2)
+        self.assertEqual(sent[0]["status"], 413)
 
     def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
         bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]

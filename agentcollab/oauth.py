@@ -32,6 +32,10 @@ GRANT_SECONDS = 30 * 24 * 60 * 60
 # retry with the token it already spent. For this long after rotation that
 # retry returns the same replacement pair; later reuse fails.
 REFRESH_GRACE_SECONDS = 60
+# The staging boundary rejects token requests over 8 KiB. This middleware
+# sits in front of it, so it enforces the same limit while reading instead
+# of buffering an unbounded body first.
+MAX_FORM_BODY_BYTES = 8192
 CHATGPT_REDIRECT = re.compile(
     r"https://chatgpt\.com/(?:connector_platform_oauth_redirect|connector/oauth/[A-Za-z0-9_-]{1,128})"
 )
@@ -64,6 +68,10 @@ class BasicClientIdMiddleware:
     cannot normalize, because the client registered another method, is
     unknown, or its credentials conflict with the body's, is refused with
     invalid_client instead of being passed through.
+
+    The body is read only up to the staging boundary's 8 KiB token-request
+    limit: a request past the limit is refused with 413 as soon as the
+    limit is crossed, without reading or parsing the rest.
     """
 
     def __init__(self, app, paths, resolvers=None):
@@ -84,6 +92,14 @@ class BasicClientIdMiddleware:
                 await self.app(scope, self._replay(message), send)
                 return
             body += message.get("body", b"")
+            if len(body) > MAX_FORM_BODY_BYTES:
+                payload = b"Request too large"
+                await send({"type": "http.response.start", "status": 413, "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(payload)).encode()),
+                ]})
+                await send({"type": "http.response.body", "body": payload})
+                return
             if not message.get("more_body"):
                 break
         credentials = self._header_credentials(scope, body)

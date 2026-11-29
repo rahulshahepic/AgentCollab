@@ -240,6 +240,12 @@ class AdminOAuthTests(unittest.TestCase):
                                                     "Accept": "application/json, text/event-stream"},
                              json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
             self.assertEqual(rpc.status_code, 200, rpc.text)
+            # The admin issuer's token path enforces the same 8 KiB limit
+            # while reading, before any normalization or exchange.
+            oversized = owner.post("/admin-oauth/token", headers={"Origin": origin}, data={
+                "grant_type": "refresh_token", "refresh_token": "synthetic", "pad": "x" * 9000,
+            })
+            self.assertEqual(oversized.status_code, 413, oversized.text)
 
     def test_stale_role_does_not_count_as_a_replacement_admin(self):
         from agentcollab.store import StoreError
