@@ -183,6 +183,82 @@ class AdminMCPTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM pilot_mail_status "
                                         "WHERE email = ?", (email,)).fetchone()[0], 0)
 
+    def test_remove_pilot_account_delivery_metrics_and_pause(self):
+        app = create_app(self.config.database, 3000, staging=self.config)
+        with TestClient(app, base_url=self.origin, follow_redirects=False) as client, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            self.assertEqual(sign_in(client, self.origin, ADMIN_EMAIL, send=send).status_code, 303)
+            self.tool(client, "send_invite", email=self.regular_pilot)
+            member = TestClient(app, base_url=self.origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(accept_invite(member, self.origin, send.call_args.args[2]).status_code, 303)
+            # Seed delivery state: one queued event and one exhausted row.
+            store = Store(self.config.database)
+            sender = store.add_agent(STAGING_WORKSPACE, "Metrics sender")
+            recipient = store.add_agent(STAGING_WORKSPACE, "Metrics recipient")
+            store.issue_token(STAGING_WORKSPACE, "Metrics sender")
+            store.issue_token(STAGING_WORKSPACE, "Metrics recipient")
+            message_id = store.send(STAGING_WORKSPACE, sender, recipient, "metrics", "req-m")
+            with store.session(write=True) as db:
+                db.execute("INSERT INTO oauth_grants (client_id, agent_id, access_digest, refresh_digest, "
+                           "access_expires, grant_expires) VALUES ('metrics-client', ?, 'a', 'r', "
+                           "9999999999, 9999999999)", (recipient,))
+                db.execute("INSERT INTO event_subscriptions (id, client_id, agent_id, url, secret, expires) "
+                           "VALUES ('metrics-sub', 'metrics-client', ?, "
+                           "'https://connectors.api.openai.com/mcp-events/main', x'00', 9999999999)",
+                           (recipient,))
+                db.execute("INSERT INTO event_outbox (subscription_id, message_id, attempts, next_attempt, "
+                           "last_error) VALUES ('metrics-sub', ?, 12, 1, 'gone')", (message_id,))
+            store.note_worker_error("CallbackError")
+            # Exhausted rows are not queued work: the queue reads empty.
+            delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
+            self.assertEqual(delivery["queued"], 0)
+            self.assertEqual(delivery["exhausted"], 1)
+            self.assertIsNone(delivery["oldest_queued_age_seconds"])
+            self.assertEqual(delivery["last_worker_error"]["class"], "CallbackError")
+            self.assertFalse(delivery["paused"])
+            # A second message now that the subscription exists: the trigger queues it fresh.
+            store.send(STAGING_WORKSPACE, sender, recipient, "metrics two", "req-m2")
+            delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
+            self.assertEqual(delivery["queued"], 1)
+            self.assertEqual(delivery["exhausted"], 1)
+            self.assertIsNotNone(delivery["oldest_queued_age_seconds"])
+            paused = self.tool(client, "set_delivery_pause", paused=True)["structuredContent"]
+            self.assertTrue(paused["delivery_paused"])
+            delivery = self.tool(client, "get_pilot_operations")["structuredContent"]["delivery"]
+            self.assertTrue(delivery["paused"])
+            self.tool(client, "set_delivery_pause", paused=False)
+            # Removal needs the exact address repeated as confirmation.
+            mismatch = self.tool(client, "remove_pilot_account", email=self.regular_pilot,
+                                 confirm_email="other@example.test")
+            self.assertTrue(mismatch["isError"])
+            removed = self.tool(client, "remove_pilot_account", email=self.regular_pilot,
+                                confirm_email=self.regular_pilot)["structuredContent"]
+            self.assertTrue(removed["removed"])
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            self.assertFalse(self.account(snapshot, self.regular_pilot)["registered"])
+            # The removal's own audit record must not write the address back.
+            removals = [row for row in snapshot["recent_admin_actions"]
+                        if row["action"] == "remove_pilot_account"]
+            self.assertTrue(removals)
+            self.assertEqual({row["target"] for row in removals}, {"deleted-account"})
+            # A retry against the deleted account stays redacted too.
+            retry = self.tool(client, "remove_pilot_account", email=self.regular_pilot,
+                              confirm_email=self.regular_pilot)["structuredContent"]
+            self.assertFalse(retry["removed"])
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            removals = [row for row in snapshot["recent_admin_actions"]
+                        if row["action"] == "remove_pilot_account"]
+            self.assertEqual({row["target"] for row in removals}, {"deleted-account"})
+            self.assertLessEqual({"removed", "absent"},
+                                 {row["outcome"] for row in removals})
+            # The configured admin cannot be removed until the setting moves.
+            blocked = self.tool(client, "remove_pilot_account", email=ADMIN_EMAIL,
+                                confirm_email=ADMIN_EMAIL)
+            self.assertTrue(blocked["isError"])
+            self.assertIn("AGENTCOLLAB_ADMIN_EMAIL", json.dumps(blocked))
+
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"
         with self.client() as client, patch("agentcollab.pilot_mail.HTTPSConnection") as https:

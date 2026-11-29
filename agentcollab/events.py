@@ -225,13 +225,19 @@ class InboxEvents:
     def dispatch_one(self):
         now = int(time())
         with self.store.session(write=True) as db:
+            control = db.execute("SELECT paused FROM delivery_control WHERE id = 1").fetchone()
+            if control and control["paused"]:
+                # Operator pause (#44): hold everything, lose nothing.
+                return False
             db.execute("DELETE FROM event_subscriptions WHERE expires <= ?", (now,))
             job = db.execute("""
                 SELECT j.*, s.url, s.secret, m.created, m.workspace FROM event_outbox j
                 JOIN event_subscriptions s ON s.id = j.subscription_id
                 JOIN oauth_grants g ON g.client_id = s.client_id AND g.agent_id = s.agent_id
+                JOIN agents a ON a.id = s.agent_id
                 JOIN messages m ON m.id = j.message_id
                 WHERE j.next_attempt <= ? AND g.grant_expires > ? AND j.attempts < ?
+                AND a.paused = 0
                 AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                 ORDER BY j.next_attempt, j.message_id LIMIT 1
             """, (now, now, MAX_ATTEMPTS)).fetchone()
@@ -274,8 +280,13 @@ class InboxEvents:
         while True:
             try:
                 processed = await run_in_threadpool(self.dispatch_one)
-            except Exception:
+                await run_in_threadpool(self.store.note_worker_success)
+            except Exception as exc:
                 LOGGER.exception("Inbox event worker failed")
+                try:
+                    await run_in_threadpool(self.store.note_worker_error, type(exc).__name__)
+                except Exception:
+                    LOGGER.exception("Could not record the worker error")
                 processed = False
             if not processed:
                 await asyncio.sleep(2)

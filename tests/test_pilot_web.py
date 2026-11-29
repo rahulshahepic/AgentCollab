@@ -18,6 +18,30 @@ from tests.support import ADMIN_EMAIL, emailed_code, sign_in, staging_config
 
 
 class PilotBrowserTests(unittest.TestCase):
+    def test_agents_page_pause_and_resume(self):
+        origin = "https://pilot.example.test"
+        directory = self.enterContext(TemporaryDirectory())
+        config = staging_config(origin, directory, pilot_emails=())
+        app = create_app(config.database, 3000, staging=config)
+        with TestClient(app, base_url=origin, follow_redirects=False) as owner, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL, send=send).status_code, 303)
+            from agentcollab.staging import STAGING_WORKSPACE
+            from agentcollab.store import Store
+            agent_id = Store(config.database).add_agent(STAGING_WORKSPACE, "Pausable agent")
+            page = owner.get("/agents")
+            self.assertIn("Pause delivery", page.text)
+            paused = owner.post(f"/agents/{agent_id}/pause", headers={"Origin": origin}, data={})
+            self.assertEqual(paused.status_code, 303)
+            page = owner.get("/agents")
+            self.assertIn("Paused", page.text)
+            self.assertIn("Resume delivery", page.text)
+            resumed = owner.post(f"/agents/{agent_id}/resume", headers={"Origin": origin}, data={})
+            self.assertEqual(resumed.status_code, 303)
+            self.assertNotIn("Resume delivery", owner.get("/agents").text)
+
+
     def test_settings_delete_account_flow(self):
         origin = "https://pilot.example.test"
         email = "doomed@example.test"
