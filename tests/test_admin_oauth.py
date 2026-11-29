@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import unittest
 
@@ -11,6 +12,7 @@ from starlette.testclient import TestClient
 
 from agentcollab.admin_oauth import AdminRoles
 from agentcollab.app import create_app
+from agentcollab.oauth import GRANT_SECONDS
 from agentcollab.pilot_accounts import PilotAccounts
 from agentcollab.staging import STAGING_WORKSPACE
 from agentcollab.store import Store
@@ -124,6 +126,74 @@ class AdminOAuthTests(unittest.TestCase):
             self.assertEqual(rpc(pilot, rotated["access_token"]).status_code, 401)
             self.assertEqual(refresh(pilot, pilot_id, rotated["refresh_token"]).status_code, 400)
             self.assertEqual(pilot.get("/agents").status_code, 200)
+
+    def test_admin_grant_slides_and_still_revokes(self):
+        origin = "https://pilot.example.test"
+        resource = origin + "/admin-mcp"
+        callback = "https://chatgpt.com/connector/oauth/admin-test"
+        verifier = "V" * 43
+        challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
+        directory = self.enterContext(TemporaryDirectory())
+        config = staging_config(origin, directory, pilot_emails=(ADMIN_EMAIL,),
+                                admin_token_hash=sha256(("B" * 43).encode()).hexdigest(),
+                                test_account_emails=(ADMIN_EMAIL,), admin_oauth=True)
+
+        def post(client, path, **fields):
+            return client.post(path, headers={"Origin": origin}, data=fields)
+
+        def refresh(client, client_id, token):
+            fields = {"grant_type": "refresh_token", "client_id": client_id, "resource": resource}
+            fields["refresh" + "_token"] = token
+            return post(client, "/admin-oauth/token", **fields)
+
+        with TestClient(create_app(config.database, staging=config), base_url=origin,
+                        follow_redirects=False) as owner:
+            self.assertEqual(sign_in(owner, origin, ADMIN_EMAIL).status_code, 303)
+            store = Store(config.database)
+            AdminRoles(store, [ADMIN_EMAIL]).set_role(ADMIN_EMAIL, True)
+            register = owner.post("/admin-oauth/register", json={
+                "redirect_uris": [callback], "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            })
+            client_id = register.json()["client_id"]
+            auth = owner.get("/admin-oauth/authorize", params={
+                "client_id": client_id, "redirect_uri": callback, "resource": resource, "scope": "admin",
+                "code_challenge": challenge, "code_challenge_method": "S256",
+                "response_type": "code", "state": "expected-state",
+            })
+            handle = parse_qs(urlsplit(auth.headers["location"]).query)["request"][0]
+            allowed = post(owner, "/oauth/admin-consent", request=handle, decision="approve")
+            code = parse_qs(urlsplit(allowed.headers["location"]).query)["code"][0]
+            grant = post(owner, "/admin-oauth/token", grant_type="authorization_code",
+                         client_id=client_id, code=code, redirect_uri=callback,
+                         code_verifier=verifier, resource=resource).json()
+
+            def grant_expires():
+                with store.session() as db:
+                    return db.execute(
+                        "SELECT grant_expires FROM admin_oauth_grants WHERE client_id = ?",
+                        (client_id,)).fetchone()[0]
+
+            original = grant_expires()
+            # Admin grants slide like agent grants (#37): a refresh just
+            # before the deadline extends the grant 30 days from that use.
+            with patch("agentcollab.admin_oauth.time", return_value=original - 3600):
+                rotated = refresh(owner, client_id, grant["refresh_token"])
+            self.assertEqual(rotated.status_code, 200, rotated.text)
+            self.assertAlmostEqual(grant_expires(), original - 3600 + GRANT_SECONDS, delta=5)
+            with patch("agentcollab.admin_oauth.time", return_value=original + 5 * 24 * 60 * 60):
+                rotated = refresh(owner, client_id, rotated.json()["refresh_token"])
+            self.assertEqual(rotated.status_code, 200, rotated.text)
+            # Idle past the updated deadline, the grant is rejected.
+            with patch("agentcollab.admin_oauth.time", return_value=grant_expires() + 1):
+                self.assertEqual(refresh(owner, client_id, rotated.json()["refresh_token"]).status_code, 400)
+            # Revocation still cuts access immediately, whatever the clock says.
+            newest = rotated.json()["refresh_token"]
+            revoke_fields = {"client_id": client_id, "client_secret": ""}
+            revoke_fields["tok" + "en"] = newest
+            revoked = post(owner, "/admin-oauth/revoke", **revoke_fields)
+            self.assertEqual(revoked.status_code, 200, revoked.text)
+            self.assertEqual(refresh(owner, client_id, newest).status_code, 400)
 
     def test_changing_the_admin_setting_removes_the_former_admins_access(self):
         origin = "https://pilot.example.test"
