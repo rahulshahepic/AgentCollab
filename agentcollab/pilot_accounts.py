@@ -250,6 +250,19 @@ class PilotAccounts:
             db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_links WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "pilot_mail_status" in tables:
+                # Operator diagnostics keyed by address go with the account;
+                # only the digest tombstone below may keep a trace of it.
+                db.execute("DELETE FROM pilot_mail_status WHERE email = ?", (email,))
+            if "pilot_admin_audit" in tables:
+                # The audit event itself is retained for 90 days, but the
+                # deleted address is redacted from target and actor.
+                db.execute("UPDATE pilot_admin_audit SET target = 'deleted-account' "
+                           "WHERE target = ?", (email,))
+                db.execute("UPDATE pilot_admin_audit SET actor = 'deleted-account' "
+                           "WHERE actor = ?", (email,))
             db.execute("INSERT INTO account_deletions VALUES (?, ?) "
                        "ON CONFLICT(email_digest) DO UPDATE SET deleted_at = excluded.deleted_at",
                        (digest(email), time()))

@@ -56,6 +56,36 @@ class AdminMCPTests(unittest.TestCase):
         contents = json.loads(connection.request.call_args.kwargs["body"])
         return contents, re.search(r"one-time code: (\S+)", contents["text"])[1]
 
+    def test_account_deletion_redacts_address_from_operations(self):
+        app = create_app(self.config.database, 3000, staging=self.config)
+        with TestClient(app, base_url=self.origin, follow_redirects=False) as client, patch(
+            "agentcollab.pilot_mail.ResendPilotMail.send_link"
+        ) as send:
+            self.assertEqual(sign_in(client, self.origin, ADMIN_EMAIL, send=send).status_code, 303)
+            self.tool(client, "send_invite", email=self.regular_pilot)
+            member = TestClient(app, base_url=self.origin, follow_redirects=False)
+            self.addCleanup(member.close)
+            self.assertEqual(accept_invite(member, self.origin, send.call_args.args[2]).status_code, 303)
+            # A sign-in link leaves a mail outcome and an audit entry naming the address.
+            result = self.tool(client, "send_sign_in_link", email=self.regular_pilot)
+            self.assertEqual(result["structuredContent"]["status"], "sent")
+            pilot = PilotAccounts(Store(self.config.database),
+                                  (self.email, self.regular_pilot), ADMIN_EMAIL)
+            self.assertTrue(pilot.delete_account(self.regular_pilot))
+            snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
+            # The allowlist roster still names the address (it is config, not
+            # history); the retained history must not.
+            history = json.dumps({
+                "latest_mail_outcomes": snapshot["latest_mail_outcomes"],
+                "recent_admin_actions": snapshot["recent_admin_actions"],
+            })
+            self.assertNotIn(self.regular_pilot, history)
+            # The audit event survives with its metadata, address redacted.
+            actions = [row for row in snapshot["recent_admin_actions"]
+                       if row["action"] == "send_sign_in_link"]
+            self.assertTrue(actions)
+            self.assertTrue(all(row["target"] == "deleted-account" for row in actions))
+
     def test_sender_failure_recovery_and_fixture_lifecycle(self):
         sender = "staging-accounts@notify.aigent-collab.com"
         with self.client() as client, patch("agentcollab.pilot_mail.HTTPSConnection") as https:
