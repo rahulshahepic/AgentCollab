@@ -503,6 +503,35 @@ class StagingOAuthTests(unittest.TestCase):
         agents_page = self.client.get("/agents", auth=self.owner)
         self.assertIn("Expires", agents_page.text)
 
+    def test_grant_expires_after_thirty_idle_days(self):
+        client_id = self.register().json()["client_id"]
+        location = self.authorize(client_id).headers["location"]
+        approved = self.consent(location)
+        code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        tokens = self.exchange(client_id, code).json()
+
+        def grant_expires():
+            with self.store.session() as db:
+                return db.execute(
+                    "SELECT grant_expires FROM oauth_grants WHERE client_id = ?",
+                    (client_id,)).fetchone()[0]
+
+        original = grant_expires()
+        # A refresh just before the deadline succeeds and slides the grant.
+        with patch("agentcollab.oauth.time", return_value=original - 3600):
+            refreshed = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.assertAlmostEqual(grant_expires(), original - 3600 + GRANT_SECONDS, delta=5)
+        # Past the original 30-day cutoff the rotated token still works,
+        # because the grant slid; the old code hard-expired here (#37).
+        with patch("agentcollab.oauth.time", return_value=original + 5 * 24 * 60 * 60):
+            refreshed = self.refresh(client_id, refreshed.json()["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        # Left idle until the updated deadline, the grant is rejected.
+        with patch("agentcollab.oauth.time", return_value=grant_expires() + 1):
+            rejected = self.refresh(client_id, refreshed.json()["refresh_token"])
+        self.assertEqual(rejected.status_code, 400)
+
     def test_client_secret_basic_authenticates_with_header_only(self):
         registration = self.client.post("/register", json={
             "redirect_uris": [self.redirect], "token_endpoint_auth_method": "client_secret_basic",
