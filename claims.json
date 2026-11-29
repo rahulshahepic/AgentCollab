@@ -1,4 +1,13 @@
 {
   "version": 1,
-  "claims": {}
+  "claims": {
+    "47": {
+      "owner": "colombo-muse-pilot-prep-20261129",
+      "batch": "colombo-resend-docs-20261129",
+      "mode": "manual",
+      "branch": "claude/resend-docs",
+      "pr": null,
+      "expires_at": null
+    }
+  }
 }
