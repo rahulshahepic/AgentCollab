@@ -149,7 +149,11 @@ class Store:
                    EXISTS (
                        SELECT 1 FROM oauth_grants WHERE agent_id = agents.id
                        AND grant_expires > CAST(strftime('%s', 'now') AS INTEGER)
-                   ) AS oauth_linked FROM agents WHERE workspace = ? AND disconnected = 0 ORDER BY name_key""",
+                   ) AS oauth_linked,
+                   (
+                       SELECT max(grant_expires) FROM oauth_grants WHERE agent_id = agents.id
+                       AND grant_expires > CAST(strftime('%s', 'now') AS INTEGER)
+                   ) AS grant_expires FROM agents WHERE workspace = ? AND disconnected = 0 ORDER BY name_key""",
                 (workspace,),
             )]
 

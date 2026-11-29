@@ -453,7 +453,9 @@ class StagingOAuth:
                 replacement = (self.sign("rotated-access", refresh_token.token),
                                self.sign("rotated-refresh", refresh_token.token))
                 if digest == row["refresh_digest"]:
-                    return self.issue(db, client.client_id, row["agent_id"], now, row["grant_expires"],
+                    # The grant slides on use (#37): an active agent keeps its
+                    # connection; only 30 days without a refresh expires it.
+                    return self.issue(db, client.client_id, row["agent_id"], now, now + GRANT_SECONDS,
                                       previous_refresh=digest, previous_expires=now + REFRESH_GRACE_SECONDS,
                                       tokens=replacement)
                 # A retry inside the grace window: only valid while the grant
