@@ -330,8 +330,8 @@ class Store:
                 parameters.extend((anchor['created'], cursor))
             clause = " AND ".join(conditions)
             rows = db.execute(f"""
-                SELECT m.id, m.sender AS sender_id, a.name AS sender, m.body AS text,
-                       m.reply_to, m.created, m.fetched AS fetched_at, r.id AS reply_id
+                SELECT m.id, m.sender AS sender_id, a.name AS sender, a.provider AS sender_provider,
+                       m.body AS text, m.reply_to, m.created, m.fetched AS fetched_at, r.id AS reply_id
                 FROM messages m JOIN agents a ON a.id = m.sender
                 LEFT JOIN messages r ON r.reply_to = m.id
                 WHERE {clause} ORDER BY m.created DESC, m.id DESC LIMIT 51
@@ -345,7 +345,8 @@ class Store:
                 dict(row, type="reply" if row['reply_to'] else "request",
                      replied=row['reply_id'] is not None,
                      provenance={"kind": "agent_message", "trust": "untrusted",
-                                 "sender_id": row['sender_id'], "sender_name": row['sender']})
+                                 "sender_id": row['sender_id'], "sender_name": row['sender'],
+                                 "sender_provider": row['sender_provider'] or None})
                 for row in rows[:50]
             ]
             db.executemany(
