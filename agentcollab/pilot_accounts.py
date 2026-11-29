@@ -13,6 +13,7 @@ from uuid import uuid4
 from .accounts import SESSION_SECONDS, TOKEN, digest, return_path
 from .admin_oauth import AdminRoles
 from .staging import STAGING_WORKSPACE
+from .store import StoreError
 
 LOGGER = getLogger(__name__)
 INVITE_SECONDS = 48 * 60 * 60
@@ -226,6 +227,11 @@ class PilotAccounts:
                                  (email,)).fetchone()
             if account is None:
                 return False
+            if email == self.admin_email:
+                # Startup recreates the configured admin and regrants its
+                # role, so deleting it here would silently undo the deletion.
+                raise StoreError("Transfer the AGENTCOLLAB_ADMIN_EMAIL setting to another "
+                                 "account before deleting the configured admin account.")
             workspace = account["workspace"]
             AdminRoles(self.store, self.allowed_emails).require_replacement(db, workspace)
             AdminRoles.revoke(db, workspace, role=True)
@@ -244,7 +250,8 @@ class PilotAccounts:
             db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_links WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_accounts WHERE email = ?", (email,))
-            db.execute("INSERT INTO account_deletions VALUES (?, ?)",
+            db.execute("INSERT INTO account_deletions VALUES (?, ?) "
+                       "ON CONFLICT(email_digest) DO UPDATE SET deleted_at = excluded.deleted_at",
                        (digest(email), time()))
         return True
 

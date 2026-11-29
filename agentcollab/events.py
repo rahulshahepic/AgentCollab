@@ -271,23 +271,12 @@ class InboxEvents:
         return True
 
     async def run(self):
-        last_purge = 0.0
         while True:
             try:
                 processed = await run_in_threadpool(self.dispatch_one)
             except Exception:
                 LOGGER.exception("Inbox event worker failed")
                 processed = False
-            if time() - last_purge >= 24 * 60 * 60:
-                # Daily retention purge (#43); the app also purges at startup,
-                # so a restored database is reconciled before it serves.
-                last_purge = time()
-                try:
-                    purged = await run_in_threadpool(self.store.purge_expired, MAX_ATTEMPTS)
-                    if any(purged.values()):
-                        LOGGER.info("Retention purge removed %s", purged)
-                except Exception:
-                    LOGGER.exception("Retention purge failed")
             if not processed:
                 await asyncio.sleep(2)
 

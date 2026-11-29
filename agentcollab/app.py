@@ -1,5 +1,6 @@
 """Web interface and MCP transport for local preview and private staging."""
 
+import asyncio
 from asyncio import TaskGroup
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
@@ -49,6 +50,29 @@ from .store import AGENT_PROVIDERS, Store, StoreError
 
 LOCAL_WORKSPACE = "local-preview"
 LOGGER = getLogger(__name__)
+RETENTION_INTERVAL = 24 * 60 * 60
+RETENTION_RETRY = 60
+
+
+async def retention_loop(store, *, interval=RETENTION_INTERVAL, retry=RETENTION_RETRY):
+    """Run the retention purge on a schedule owned by the app lifespan, so
+    it runs whether or not event delivery is configured (#43). A failed
+    purge retries with backoff instead of waiting for the next interval."""
+    backoff = retry
+    while True:
+        try:
+            purged = await run_in_threadpool(store.purge_expired, MAX_ATTEMPTS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Retention purge failed; retrying with backoff")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, interval)
+            continue
+        backoff = retry
+        if any(purged.values()):
+            LOGGER.info("Retention purge removed %s", purged)
+        await asyncio.sleep(interval)
 GOOGLE_BIND_COOKIE = "__Host-agentcollab-google-bind"
 # Sign-in errors are shown by code so a link can never inject page text.
 SIGN_IN_ERRORS = {
@@ -371,11 +395,13 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 await stack.enter_async_context(admin_server.session_manager.run())
             tasks = await stack.enter_async_context(TaskGroup())
             worker = tasks.create_task(events.run()) if events and not events.discovery_only else None
+            retention = tasks.create_task(retention_loop(store))
             try:
                 yield
             finally:
                 if worker:
                     worker.cancel()
+                retention.cancel()
 
     async def is_admin(request):
         principal = getattr(request.state, "principal", None)

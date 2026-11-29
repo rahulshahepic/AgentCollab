@@ -139,8 +139,9 @@ have their own request budget and service-wide ceiling, and each address can be
 sent at most one link a minute.
 
 Retention and backups: message content is physically deleted 30 days after
-creation, not just hidden from reads. The purge runs at startup and daily from
-the delivery worker; delivery rows that exhausted their retries are kept seven
+creation, not just hidden from reads. The purge runs at startup and daily on a
+schedule owned by the app itself, whether or not event delivery is configured;
+delivery rows that exhausted their retries are kept seven
 days past their last attempt as body-free diagnostics, and the admin audit log
 keeps 90 days. A pilot user can delete their own account from Settings: access
 is revoked and the workspace content purged in one transaction, and only a

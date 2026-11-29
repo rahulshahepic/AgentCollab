@@ -65,6 +65,31 @@ class PilotAccountTests(unittest.TestCase):
             self.accounts.delete_account(self.admin)
         self.assertTrue(self.accounts.account_exists(self.admin))
 
+    def test_configured_admin_cannot_delete_even_with_a_second_admin(self):
+        configured = PilotAccounts(self.store, self.addresses, self.addresses[0])
+        configured.configure_admin()
+        roles = AdminRoles(self.store, configured.allowed_emails)
+        session = configured.redeem(configured.issue_invite(self.addresses[1]), "invite")
+        self.assertIsNotNone(session)
+        roles.set_role(self.addresses[1], True)
+        # A second admin exists, yet startup would recreate the configured
+        # admin and regrant its role, so deletion stays blocked for it.
+        with self.assertRaises(StoreError):
+            configured.delete_account(self.addresses[0])
+        self.assertTrue(configured.account_exists(self.addresses[0]))
+        # The non-configured admin can delete; the configured one remains.
+        self.assertTrue(configured.delete_account(self.addresses[1]))
+
+    def test_delete_reenroll_and_delete_again(self):
+        first = self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
+        self.assertIsNotNone(first)
+        self.assertTrue(self.accounts.delete_account(self.addresses[0]))
+        second = self.accounts.redeem(self.accounts.issue_invite(self.addresses[0]), "invite")
+        self.assertIsNotNone(second)
+        self.assertTrue(self.accounts.delete_account(self.addresses[0]))
+        self.assertTrue(self.accounts.deletion_recorded(self.addresses[0]))
+        self.assertFalse(self.accounts.account_exists(self.addresses[0]))
+
     def test_configured_admin_is_a_user_with_the_admin_role(self):
         self.assertEqual(self.accounts.account_state(self.admin), "account")
         # The first admin inherits the workspace used before accounts existed.
