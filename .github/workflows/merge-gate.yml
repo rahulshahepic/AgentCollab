@@ -1,0 +1,23 @@
+name: Merge gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+
+permissions: {}
+
+jobs:
+  merge-gate:
+    name: merge-gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the Ready to merge label
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if printf '%s' "$LABELS" | grep -q '"Ready to merge"'; then
+            echo "The Ready to merge label is present."
+          else
+            echo "::error::Merging requires the 'Ready to merge' label, applied by the independent review flow after clearance."
+            exit 1
+          fi
