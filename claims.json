@@ -6,7 +6,7 @@
       "batch": "colombo-grant-expiry-20261129",
       "mode": "manual",
       "branch": "claude/grant-expiry",
-      "pr": null,
+      "pr": 64,
       "expires_at": null
     }
   }
