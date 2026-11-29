@@ -4,6 +4,7 @@ import hashlib
 import secrets
 import sqlite3
 from contextlib import contextmanager
+from time import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -108,9 +109,20 @@ class Store:
                     WHERE s.agent_id = NEW.recipient AND s.expires > unixepoch() AND g.grant_expires > unixepoch();
                 END;
             """)
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS delivery_control (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS delivery_worker_status (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_error_class TEXT, last_error_at INTEGER, last_success_at INTEGER
+                );
+            """)
             db.execute("BEGIN IMMEDIATE")
             if not any(row["name"] == "provider" for row in db.execute("PRAGMA table_info(agents)")):
                 db.execute("ALTER TABLE agents ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
+            if not any(row["name"] == "paused" for row in db.execute("PRAGMA table_info(agents)")):
+                db.execute("ALTER TABLE agents ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
             if not any(row["name"] == "last_error" for row in db.execute("PRAGMA table_info(event_outbox)")):
                 db.execute("ALTER TABLE event_outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
             grant_columns = {row["name"] for row in db.execute("PRAGMA table_info(oauth_grants)")}
@@ -145,7 +157,7 @@ class Store:
     def list_agents(self, workspace):
         with self.session() as db:
             return [dict(row, linked=bool(row["manual_credential"] or row["oauth_linked"])) for row in db.execute(
-                """SELECT id, name, provider, token_hash IS NOT NULL AS manual_credential,
+                """SELECT id, name, provider, paused, token_hash IS NOT NULL AS manual_credential,
                    EXISTS (
                        SELECT 1 FROM oauth_grants WHERE agent_id = agents.id
                        AND grant_expires > CAST(strftime('%s', 'now') AS INTEGER)
@@ -204,6 +216,44 @@ class Store:
             db.execute("UPDATE agents SET disconnected = 1, token_hash = NULL WHERE id = ?",
                        (agent_id,))
             db.execute("DELETE FROM oauth_grants WHERE agent_id = ?", (agent_id,))
+
+    def set_paused(self, workspace, agent_id, paused):
+        """Pause or resume push delivery for one agent (#44). Queued events
+        are held, not dropped; inbox reads are unaffected."""
+        with self.session(write=True) as db:
+            self.active_agent(db, workspace, agent_id)
+            db.execute("UPDATE agents SET paused = ? WHERE id = ?", (1 if paused else 0, agent_id))
+
+    def delivery_paused(self):
+        with self.session() as db:
+            row = db.execute("SELECT paused FROM delivery_control WHERE id = 1").fetchone()
+        return bool(row and row["paused"])
+
+    def set_delivery_paused(self, paused):
+        """The operator-wide delivery pause (#44): the worker holds every
+        queued event until it is lifted."""
+        with self.session(write=True) as db:
+            db.execute("INSERT INTO delivery_control VALUES (1, ?) "
+                       "ON CONFLICT(id) DO UPDATE SET paused = excluded.paused",
+                       (1 if paused else 0,))
+
+    def note_worker_error(self, error_class):
+        with self.session(write=True) as db:
+            db.execute("INSERT INTO delivery_worker_status (id, last_error_class, last_error_at) "
+                       "VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                       "last_error_class = excluded.last_error_class, "
+                       "last_error_at = excluded.last_error_at",
+                       (error_class, int(time())))
+
+    def note_worker_success(self):
+        now = int(time())
+        with self.session(write=True) as db:
+            row = db.execute("SELECT last_success_at FROM delivery_worker_status WHERE id = 1").fetchone()
+            if row and row["last_success_at"] and now - row["last_success_at"] < 60:
+                return
+            db.execute("INSERT INTO delivery_worker_status (id, last_success_at) VALUES (1, ?) "
+                       "ON CONFLICT(id) DO UPDATE SET last_success_at = excluded.last_success_at",
+                       (now,))
 
     def purge_expired(self, exhausted_attempts):
         """Physically delete content past its retention (#43).

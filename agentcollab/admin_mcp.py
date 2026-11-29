@@ -16,6 +16,7 @@ from pydantic import AnyHttpUrl
 
 from .accounts import TOKEN, digest
 from .admin_oauth import ADMIN_SCOPE, ISSUER_PATH
+from .events import MAX_ATTEMPTS
 from .store import StoreError
 from .pilot_mail import MailUnavailable
 
@@ -183,6 +184,31 @@ class PilotOperations:
         self.record_for(action, email, "sent", actor, generation=generation)
         return {"email": email, "purpose": purpose, "status": "sent"}
 
+    def set_delivery_pause(self, paused, actor=None):
+        self.store.set_delivery_paused(paused)
+        self.record("set_delivery_pause", "delivery", "paused" if paused else "resumed", actor)
+        return {"delivery_paused": paused}
+
+    def remove_pilot_account(self, email, confirm_email, actor=None):
+        """Remove any allowlisted pilot account (#45), not just test
+        accounts. The caller must repeat the address as an explicit
+        confirmation; the removal itself is the #43 deletion cascade."""
+        action = "remove_pilot_account"
+        email = email.strip().lower()
+        if email not in self.pilot.allowed_emails:
+            self.record(action, "outside_allowlist", "rejected", actor)
+            raise ToolError("This address is not on the staging allowlist.")
+        if confirm_email.strip().lower() != email:
+            self.record(action, email, "confirmation_mismatch", actor)
+            raise ToolError("Repeat the exact address as confirm_email to remove this account.")
+        try:
+            removed = self.pilot.delete_account(email)
+        except StoreError as exc:
+            self.record(action, email, "rejected", actor)
+            raise ToolError(str(exc)) from exc
+        self.record(action, email, "removed" if removed else "absent", actor)
+        return {"email": email, "removed": removed}
+
     def remove_account(self, email, actor=None):
         action = "remove_test_account"
         email = self.fixture_email(email, action, actor)
@@ -218,6 +244,16 @@ class PilotOperations:
                 SELECT created, actor, action, target, outcome FROM pilot_admin_audit
                 WHERE created >= ? ORDER BY id DESC LIMIT 25
             """, (int(time()) - AUDIT_RETENTION,)).fetchall()
+            control = db.execute("SELECT paused FROM delivery_control WHERE id = 1").fetchone()
+            outbox = db.execute("""
+                SELECT count(*) AS queued,
+                       CAST(strftime('%s', 'now') - strftime('%s', min(m.created)) AS INTEGER) AS oldest_age
+                FROM event_outbox j JOIN messages m ON m.id = j.message_id
+            """).fetchone()
+            exhausted = db.execute("SELECT count(*) FROM event_outbox WHERE attempts >= ?",
+                                   (MAX_ATTEMPTS,)).fetchone()[0]
+            worker = db.execute("SELECT last_error_class, last_error_at, last_success_at "
+                                "FROM delivery_worker_status WHERE id = 1").fetchone()
         for row in accounts:
             row["admin"] = row["email"] in admins
             row["test_account"] = row["email"] in self.test_account_emails
@@ -234,6 +270,17 @@ class PilotOperations:
             },
             "latest_mail_outcomes": outcomes,
             "recent_admin_actions": [dict(row) for row in audit],
+            "delivery": {
+                "paused": bool(control and control["paused"]),
+                "queued": outbox["queued"],
+                "oldest_queued_age_seconds": outbox["oldest_age"],
+                "exhausted": exhausted,
+                "last_worker_error": (
+                    {"class": worker["last_error_class"], "at": worker["last_error_at"]}
+                    if worker and worker["last_error_class"] else None
+                ),
+                "last_worker_success_at": worker["last_success_at"] if worker else None,
+            },
         }
 
 
@@ -277,6 +324,16 @@ def create_admin_mcp(config, operations, oauth=None):
     def remove_test_account(email: str) -> dict[str, Any]:
         """Remove a synthetic account and its workspace data and revoke all related credentials."""
         return operations.remove_account(email)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False))
+    def remove_pilot_account(email: str, confirm_email: str) -> dict[str, Any]:
+        """Remove any allowlisted pilot account and purge its workspace. Repeat the address as confirm_email."""
+        return operations.remove_pilot_account(email, confirm_email)
+
+    @server.tool(annotations=WRITE)
+    def set_delivery_pause(paused: bool) -> dict[str, Any]:
+        """Pause or resume all push delivery. Queued events are held, not dropped."""
+        return operations.set_delivery_pause(paused)
 
     if oauth:
         @server.tool(annotations=WRITE)

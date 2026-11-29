@@ -138,6 +138,17 @@ The email step, code redemption, invitation acceptance and Google sign-in each
 have their own request budget and service-wide ceiling, and each address can be
 sent at most one link a minute.
 
+Delivery can be paused at two levels, and both hold queued events instead of
+dropping them: an owner can pause a single agent from the Agents page (inbox
+reads keep working, and the pause is rechecked when the worker picks each
+event), and an operator can pause all delivery with the admin MCP's
+`set_delivery_pause`. `get_pilot_operations` also reports body-free delivery
+health: the global pause state, queued count, the oldest queued event's age,
+exhausted deliveries, and the worker's last error and last success. Operators
+can remove any allowlisted pilot account with `remove_pilot_account` by
+repeating the address as an explicit confirmation; `remove_test_account`
+remains the shortcut for designated test accounts.
+
 Retention and backups: message content is physically deleted 30 days after
 creation, not just hidden from reads. The purge runs at startup and daily on a
 schedule owned by the app itself, whether or not event delivery is configured;

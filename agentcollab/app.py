@@ -143,6 +143,7 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
 
         grant_expires is the epoch time when an agent's OAuth connection
         expires if it stops refreshing (null for credential-only agents).
+        paused is true when the owner has paused push delivery for the agent.
         """
         workspace, agent_id = caller()
         agents = store.list_agents(workspace)
@@ -214,6 +215,7 @@ def invoke(action, *args, **kwargs):
 def public_agent(agent, events):
     return {"id": agent["id"], "name": agent["name"],
             "push": events is not None and events.has_subscription(agent["id"]),
+            "paused": bool(agent.get("paused")),
             "grant_expires": agent.get("grant_expires")}
 
 
@@ -289,6 +291,11 @@ def agents_page(store, workspace, *, error=None, events=None):
 </form>'''
         provider = AGENT_PROVIDERS.get(agent["provider"], "")
         status = " · ".join(filter(None, (provider, label)))
+        if agent.get("paused"):
+            status = " · ".join(filter(None, (status, "Paused")))
+        pause_form = f'''<form method="post" action="/agents/{agent_id}/{'resume' if agent.get("paused") else 'pause'}">
+<button type="submit" class="secondary">{'Resume delivery' if agent.get("paused") else 'Pause delivery'}</button>
+</form>'''
         if agent["oauth_linked"] and agent.get("grant_expires"):
             expires = datetime.fromtimestamp(agent["grant_expires"], timezone.utc).strftime("%Y-%m-%d")
             if agent["grant_expires"] - time() <= 7 * 24 * 60 * 60:
@@ -299,7 +306,7 @@ def agents_page(store, workspace, *, error=None, events=None):
 <div class="agent-detail"><form method="post" action="/agents/{agent_id}/rename">
 <label for="name-{agent_id}">Agent name</label><input id="name-{agent_id}" name="name" value="{name}" required maxlength="60">
 <button type="submit" class="secondary">Save name</button></form>
-{token_form}<form method="post" action="/agents/{agent_id}/disconnect">
+{token_form}{pause_form}<form method="post" action="/agents/{agent_id}/disconnect">
 <button type="submit" class="secondary">Disconnect</button></form></div></details>""")
     setup = '<p><a href="/connect">Connect an agent</a></p>' if workspace != LOCAL_WORKSPACE else ""
     content = banner + setup + add + '<section aria-label="Registered agents">' + "".join(rows) + '</section>'
@@ -481,6 +488,14 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     async def disconnect(request: Request):
         await browser_form(request)
         return await change(request, store.disconnect, request.path_params['agent_id'])
+
+    async def pause_agent(request: Request):
+        await browser_form(request)
+        return await change(request, store.set_paused, request.path_params['agent_id'], True)
+
+    async def resume_agent(request: Request):
+        await browser_form(request)
+        return await change(request, store.set_paused, request.path_params['agent_id'], False)
 
     async def browser_fields(request):
         origin = staging.origin if staging else f"http://{request.headers.get('host')}"
@@ -963,6 +978,8 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                    Route("/settings/delete-account", delete_account, methods=["POST"])] if pilot else []),
                 Route("/agents/{agent_id}/rename", rename, methods=["POST"]),
                 Route("/agents/{agent_id}/disconnect", disconnect, methods=["POST"]),
+                Route("/agents/{agent_id}/pause", pause_agent, methods=["POST"]),
+                Route("/agents/{agent_id}/resume", resume_agent, methods=["POST"]),
                 Route("/health", health),
                 *hosted_routes,
                 Mount("/static", StaticFiles(directory=Path(__file__).with_name("static"))),
