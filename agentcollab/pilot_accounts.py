@@ -257,6 +257,11 @@ class PilotAccounts:
             ).fetchone()
         return row["workspace"] if row else None
 
+    def email_for_workspace(self, workspace):
+        with self.store.session() as db:
+            row = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (workspace,)).fetchone()
+        return row["email"] if row else None
+
     def session_for_workspace(self, workspace):
         """New session for the account that owns a workspace.
 

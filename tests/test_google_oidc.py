@@ -308,6 +308,10 @@ class GoogleWebTests(unittest.TestCase):
                         self.assertEqual(page.status_code, 200)
                     self.assertEqual(PilotAccounts(Store(database), (email,)).workspace(
                         guest.cookies.get(SESSION_COOKIE)), workspace)
+                    # Nothing left to link: Gmail is keyed by email, Workspace is now bound.
+                    settings = guest.get("/settings").text
+                    self.assertNotIn("Connect Google", settings)
+                    self.assertIn("Ready" if not extra else "Connected", settings)
                     # A second Google identity with the same address: Gmail addresses are never
                     # reassigned, so the email decides; a Workspace address stays with the
                     # Google account that first signed in.
@@ -352,7 +356,10 @@ class GoogleWebTests(unittest.TestCase):
             self.assertIn("not linked to your AgentCollab account yet", member.get(callback.headers["location"]).text)
             # Signed in by email link, the member links Google explicitly.
             self.assertEqual(sign_in(member, origin, EMAILS[0]).status_code, 303)
-            self.assertIn("Link Google account", member.get("/").text)
+            # Settings offers Connect Google for an address Google doesn't vouch for.
+            settings = member.get("/settings").text
+            self.assertIn("Connect Google", settings)
+            self.assertIn('href="/auth/google/login?next=/settings"', settings)
             callback = run_google_flow(self, member, fake, next_path="/")
             self.assertEqual(callback.headers["location"], "/")
             # Now the bound subject signs straight into the same workspace.

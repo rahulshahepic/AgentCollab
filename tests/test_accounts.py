@@ -39,6 +39,8 @@ class SingleSignInTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers["referrer-policy"], "same-origin")
         self.assertIn('type="email"', page.text)
+        self.assertIn('<nav aria-label="Main navigation"></nav>', page.text)
+        self.assertIn('<meta name="color-scheme" content="light dark">', page.text)
         self.assertNotIn("password", page.text.lower())
         self.assertNotIn("Sign in with Google", page.text)
         self.assertEqual(self.client.post("/login", data={"email": ADMIN_EMAIL}).status_code, 403)
@@ -61,6 +63,9 @@ class SingleSignInTests(unittest.TestCase):
         activity = self.client.get("/")
         self.assertEqual(activity.status_code, 200)
         self.assertIn('<a href="/admin">Admin</a>', activity.text)
+        # Admin is a header link on every signed-in page, not a loose link on Activity.
+        self.assertIn('<nav aria-label="Main navigation"><a href="/">Activity</a><a href="/agents" aria-current="page">'
+                      'Agents</a><a href="/settings">Settings</a><a href="/admin">Admin</a></nav>', self.client.get("/agents").text)
         with TestClient(self.app(), base_url=self.origin, cookies={SESSION_COOKIE: session}) as restarted:
             self.assertEqual(restarted.get("/").status_code, 200)
         self.assertEqual(self.client.post("/logout").status_code, 403)
@@ -206,4 +211,8 @@ class SingleSignInTests(unittest.TestCase):
         self.assertEqual(sign_in(self.client, self.origin, ADMIN_EMAIL, send=self.send).status_code, 303)
         activity = self.client.get("/")
         self.assertIn("Synthetic message", activity.text)
-        self.assertIn('method="post" action="/logout"', activity.text)
+        self.assertNotIn('action="/logout"', activity.text)
+        settings = self.client.get("/settings")
+        self.assertIn('method="post" action="/logout"', settings.text)
+        self.assertIn(ADMIN_EMAIL, settings.text)
+        self.assertIn('<span class="badge">Admin</span>', settings.text)

@@ -58,6 +58,7 @@ class PilotBrowserTests(unittest.TestCase):
                 self.assertEqual(sign_in(client, origin, email, send=send).status_code, 303)
                 self.assertEqual(post(client, "/agents", name=f"Pilot agent {i}").status_code, 303)
                 self.assertNotIn('href="/admin"', client.get("/").text)
+                self.assertNotIn('href="/admin"', client.get("/agents").text)
                 self.assertEqual(post(client, "/admin", email=email).status_code, 403)
                 self.assertEqual(client.get("/admin").status_code, 403)
             for i, client in enumerate(clients):

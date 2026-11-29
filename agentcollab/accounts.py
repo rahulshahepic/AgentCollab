@@ -21,6 +21,6 @@ def return_path(value):
         target = urlsplit(value)
     except ValueError:
         return "/"
-    if target.scheme or target.netloc or target.fragment or target.path not in {"/", "/agents", "/authorize", "/oauth/consent", "/oauth/admin-consent"}:
+    if target.scheme or target.netloc or target.fragment or target.path not in {"/", "/agents", "/authorize", "/oauth/consent", "/oauth/admin-consent", "/settings"}:
         return "/"
     return value

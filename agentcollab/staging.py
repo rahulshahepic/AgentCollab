@@ -10,6 +10,8 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
+from contextvars import ContextVar
+
 from cryptography.fernet import Fernet
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -19,6 +21,10 @@ from starlette.responses import JSONResponse, PlainTextResponse, RedirectRespons
 from .accounts import SESSION_COOKIE, return_path
 
 STAGING_WORKSPACE = "railway-staging"
+# Extra main-navigation items for the signed-in account: Settings, and Admin for admins.
+ACCOUNT_NAV = ContextVar("account_nav", default=())
+# Signed-out account pages (sign-in, invitation) show no main navigation.
+SIGNED_OUT = ContextVar("signed_out", default=False)
 RAILWAY_HEALTH_HOST = "healthcheck.railway.app"
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 EMAIL = re.compile(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}")
@@ -160,11 +166,12 @@ class StagingConfig:
 class StagingBoundary:
     """Require a signed-in account on web routes and leave MCP auth to the MCP SDK."""
 
-    def __init__(self, app, config, accounts, admin_paths=()):
+    def __init__(self, app, config, accounts, admin_paths=(), roles=None):
         self.app = app
         self.config = config
         self.accounts = accounts
         self.admin_paths = admin_paths
+        self.roles = roles
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -179,7 +186,11 @@ class StagingBoundary:
             await self.exchange(scope, headers, receive, send, resource_path)
             return
         elif path in PUBLIC_PATHS or path in self.admin_paths or (self.accounts and path in SIGN_IN_PATHS):
-            await self.app(scope, receive, send)
+            signed_out = SIGNED_OUT.set(bool(self.accounts) and path in SIGN_IN_PATHS)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                SIGNED_OUT.reset(signed_out)
             return
         elif self.accounts:
             request = Request(scope)
@@ -187,7 +198,13 @@ class StagingBoundary:
             if workspace:
                 request.state.workspace = workspace
                 request.state.principal = workspace
-                await self.app(scope, receive, send)
+                request.state.admin = bool(self.roles) and await run_in_threadpool(self.roles.allows, workspace)
+                nav = ACCOUNT_NAV.set((("/settings", "Settings"),)
+                                      + ((("/admin", "Admin"),) if request.state.admin else ()))
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    ACCOUNT_NAV.reset(nav)
                 return
             if scope["method"] in {"GET", "HEAD"}:
                 destination = return_path(request.url.path + ("?" + request.url.query if request.url.query else ""))

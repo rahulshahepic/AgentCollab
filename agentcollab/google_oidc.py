@@ -194,6 +194,11 @@ class GoogleSignIn:
         )
         return True
 
+    def has_identity(self, workspace):
+        with self.store.session() as db:
+            return db.execute("SELECT 1 FROM google_identities WHERE workspace = ?",
+                              (workspace,)).fetchone() is not None
+
     def bind(self, subject, email, workspace):
         """Bind a subject to an account workspace. A subject never rebinds."""
         with self.store.session(write=True) as db:

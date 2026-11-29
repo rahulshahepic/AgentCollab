@@ -40,7 +40,7 @@ from .rate_limits import (
     ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL, INBOX_REQUESTS_PER_AGENT,
     INBOX_REQUESTS_TOTAL, RequestLimits,
 )
-from .staging import RAILWAY_HEALTH_HOST, STAGING_WORKSPACE, StagingBoundary, StagingConfig
+from .staging import ACCOUNT_NAV, RAILWAY_HEALTH_HOST, SIGNED_OUT, STAGING_WORKSPACE, StagingBoundary, StagingConfig
 from .store import AGENT_PROVIDERS, Store, StoreError
 
 
@@ -176,10 +176,11 @@ def public_agent(agent, events):
 def page(section, body, *, status=200, extra_headers=None, script=""):
     nav = "".join(
         f'<a href="{path}"' + (' aria-current="page"' if title == section else '') + f'>{title}</a>'
-        for path, title in (("/", "Activity"), ("/agents", "Agents"))
-    )
+        for path, title in (("/", "Activity"), ("/agents", "Agents"), *ACCOUNT_NAV.get())
+    ) if not SIGNED_OUT.get() else ""
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>{section} · AgentCollab</title><link rel="stylesheet" href="/static/app.css"></head>
 <body><header><div class="header-inner"><a class="brand" href="/">AgentCollab</a>
 <nav aria-label="Main navigation">{nav}</nav></div></header>
@@ -192,16 +193,19 @@ def page(section, body, *, status=200, extra_headers=None, script=""):
     })
 
 
-def activity_page(store, workspace, *, can_sign_out=False, is_admin=False, can_link_google=False):
+# Google's multicolor "G" mark for the Sign in with Google button.
+GOOGLE_MARK = """<svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>"""
+
+
+def google_button(href, label):
+    return f'<a class="button google" href="{escape(href)}">{GOOGLE_MARK}<span>{label}</span></a>'
+
+
+def activity_page(store, workspace):
     transactions = store.activity(workspace)
-    sign_out = '<form class="sign-out" method="post" action="/logout"><button class="secondary">Sign out</button></form>' if can_sign_out else ""
-    if can_link_google:
-        sign_out = '<p><a href="/auth/google/login?next=/">Link Google account</a></p>' + sign_out
-    if is_admin:
-        sign_out = '<p><a href="/admin">Admin</a></p>' + sign_out
     if not transactions:
         return page("Activity", '<div class="empty"><p>Messages between your agents will appear here.</p>'
-                    '<a class="button" href="/agents#name">Add an agent</a></div>' + sign_out)
+                    '<a class="button" href="/agents#name">Add an agent</a></div>')
     rows = []
     for row in transactions:
         timestamp = row['replied_at'] or row['created']
@@ -215,7 +219,7 @@ def activity_page(store, workspace, *, can_sign_out=False, is_admin=False, can_l
 <span class="status">{state}</span></span><span class="preview">{escape(row['body'][:140])}</span>
 <time datetime="{timestamp}">{timestamp[:16].replace('T', ' ')} UTC</time></summary>
 <div class="transaction-detail">{detail}</div></details>""")
-    return page("Activity", '<section aria-label="Recent messages">' + "".join(rows) + '</section>' + sign_out)
+    return page("Activity", '<section aria-label="Recent messages">' + "".join(rows) + '</section>')
 
 
 def agents_page(store, workspace, *, error=None, events=None):
@@ -343,9 +347,36 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return bool(principal and roles and await run_in_threadpool(roles.allows, principal))
 
     async def activity(request: Request):
-        admin = operations is not None and await is_admin(request)
-        return await run_in_threadpool(activity_page, store, workspace(request), can_sign_out=pilot is not None,
-                                       is_admin=admin, can_link_google=google is not None)
+        return await run_in_threadpool(activity_page, store, workspace(request))
+
+    def settings_page(current, admin):
+        email = pilot.email_for_workspace(current) or ""
+        gmail = email.endswith(("@gmail.com", "@googlemail.com"))
+        if google is None:
+            google_row = ""
+        else:
+            if gmail:
+                status = '<span class="badge">Ready</span>'
+                note = "Sign in with Google using this Gmail address."
+            elif google.has_identity(current):
+                status = '<span class="badge">Connected</span>'
+                note = "Your Google account signs you in."
+            else:
+                status = google_button("/auth/google/login?next=/settings", "Connect Google")
+                note = "Connect once, then sign in with Google instead of waiting for an email."
+            google_row = (f'<div class="method"><div><strong>Google</strong><span class="quiet">{note}</span></div>'
+                          f'{status}</div>')
+        role = ' <span class="badge">Admin</span>' if admin else ""
+        return page("Settings", f"""
+<section class="card" aria-labelledby="account"><h2 id="account">Account</h2>
+<p><strong>{escape(email)}</strong>{role}</p></section>
+<section class="card" aria-labelledby="sign-in"><h2 id="sign-in">Sign-in methods</h2>
+<div class="method"><div><strong>Email link</strong><span class="quiet">A one-time link sent to {escape(email)}.</span></div>
+<span class="badge">On</span></div>{google_row}</section>
+<form method="post" action="/logout"><button class="secondary">Sign out</button></form>""")
+
+    async def settings(request: Request):
+        return await run_in_threadpool(settings_page, workspace(request), getattr(request.state, "admin", False))
 
     async def agents(request: Request):
         if request.method == "GET":
@@ -414,10 +445,10 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         return await form_fields(request, limit=8192), None
 
     def sign_in_form(target, error="", email=""):
-        google_button = ""
+        google_button_html = ""
         if google:
-            google_button = (f'<p class="or">or</p><a class="button secondary google" href="/auth/google/login?'
-                             f'{escape(urlencode({"next": target}))}">Sign in with Google</a>')
+            google_button_html = ('<p class="or">or</p>' + google_button(
+                "/auth/google/login?" + urlencode({"next": target}), "Sign in with Google"))
         return page("Sign in", f"""{error_banner(error)}
 <form class="sign-in" method="post" action="/login">
 <input type="hidden" name="next" value="{escape(target)}">
@@ -425,7 +456,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 <input id="email" type="email" name="email" maxlength="254" value="{escape(email)}" autocomplete="email"
  autocapitalize="none" inputmode="email" required>
 <button type="submit">Email me a sign-in link</button>
-</form>{google_button}""", status=400 if error in SIGN_IN_ERRORS else 200)
+</form>{google_button_html}""", status=400 if error in SIGN_IN_ERRORS else 200)
 
     def code_form(heading, action, target, intro, error=""):
         return page(heading, f"""{error_banner(error)}<p>{intro}</p>
@@ -787,7 +818,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         admin_discovery = "/.well-known/oauth-authorization-server" + ISSUER_PATH
         public_admin_paths = admin_paths + admin_auth_paths + ((admin_discovery,) if admin_oauth else ())
         middleware.append(Middleware(StagingBoundary, config=staging, accounts=pilot,
-                                     admin_paths=public_admin_paths))
+                                     admin_paths=public_admin_paths, roles=roles if operations else None))
         if admin_oauth:
             metadata = next(route for route in admin_auth_routes if route.path == "/.well-known/oauth-authorization-server")
             hosted_routes.extend([
@@ -820,6 +851,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
         hosted_routes.extend(Route(path, admin_app) for path in admin_paths)
     return Starlette(
         routes=[Route("/", activity), Route("/agents", agents, methods=["GET", "POST"]),
+                *([Route("/settings", settings)] if pilot else []),
                 Route("/agents/{agent_id}/rename", rename, methods=["POST"]),
                 Route("/agents/{agent_id}/disconnect", disconnect, methods=["POST"]),
                 Route("/health", health),
