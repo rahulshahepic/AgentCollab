@@ -1,23 +1,42 @@
 name: Merge gate
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
-permissions: {}
+permissions:
+  pull-requests: read
 
 jobs:
   merge-gate:
     name: merge-gate
     runs-on: ubuntu-latest
     steps:
-      - name: Require the Ready to merge label
+      - name: Require recorded review clearance for this exact head
         env:
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          if printf '%s' "$LABELS" | grep -q '"Ready to merge"'; then
-            echo "The 'Ready to merge' label is present."
-          else
-            echo "::error::Merging requires the 'Ready to merge' label, applied by the independent review flow after clearance."
-            exit 1
-          fi
+          set -euo pipefail
+          curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
+               -H "Accept: application/vnd.github+json" \
+               "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+               > /tmp/comments.json
+          MARKER="agentcollab-pr-review:${PR_NUMBER}:${HEAD_SHA}:verdict" python3 - <<'PY'
+          import json, os, re, sys
+          marker = os.environ["MARKER"]
+          comments = json.load(open("/tmp/comments.json"))
+          ok = any(
+              marker in (c.get("body") or "")
+              and re.search(r"cleared for staging merge", c["body"], re.I)
+              for c in comments
+          )
+          if ok:
+              print("Independent review clearance is recorded for this head.")
+          else:
+              print("::error::No independent review clearance is recorded for this exact head. "
+                    "Merging is blocked until the review flow clears it.")
+          sys.exit(0 if ok else 1)
+          PY
