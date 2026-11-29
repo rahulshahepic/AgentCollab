@@ -1,12 +1,12 @@
 {
   "version": 1,
   "claims": {
-    "46": {
+    "37": {
       "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-untrusted-messages-20261129",
+      "batch": "colombo-grant-expiry-20261129",
       "mode": "manual",
-      "branch": "claude/untrusted-messages",
-      "pr": 63,
+      "branch": "claude/grant-expiry",
+      "pr": null,
       "expires_at": null
     }
   }
