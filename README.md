@@ -99,7 +99,8 @@ previous origin. Reauthorize and resubscribe each OAuth client after cutover.
 Enable Railway's **Wait for CI** setting on the staging source. Railway
 checks `/health` before routing traffic to the new deployment.
 
-Pilot account emails use the Resend HTTPS API. On the disposable staging
+Pilot account emails use the Resend HTTPS API, from AgentCollab's own
+Resend account, separate from the Epic Stocks Resend account. On the disposable staging
 fixture, set `AGENTCOLLAB_PILOT_EMAILS` to up to three comma-separated test
 addresses and store a Resend sending-only key for
 `notify.aigent-collab.com` in the sealed `AGENTCOLLAB_PILOT_RESEND_KEY`
