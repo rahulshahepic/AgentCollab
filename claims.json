@@ -1,12 +1,20 @@
 {
   "version": 1,
   "claims": {
-    "43": {
+    "44": {
       "owner": "colombo-muse-pilot-prep-20261129",
-      "batch": "colombo-retention-deletion-20261129",
+      "batch": "colombo-pause-delivery-health-20261129",
       "mode": "manual",
-      "branch": "claude/retention-deletion",
-      "pr": 66,
+      "branch": "claude/pause-delivery-health",
+      "pr": null,
+      "expires_at": null
+    },
+    "45": {
+      "owner": "colombo-muse-pilot-prep-20261129",
+      "batch": "colombo-pause-delivery-health-20261129",
+      "mode": "manual",
+      "branch": "claude/pause-delivery-health",
+      "pr": null,
       "expires_at": null
     }
   }
