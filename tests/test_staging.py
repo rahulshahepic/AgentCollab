@@ -104,6 +104,39 @@ class StagingTests(unittest.TestCase):
                                           follow_redirects=False).status_code, 303)
         self.assertIn("Synthetic", self.client.get("/agents", auth=self.owner).text)
 
+    def test_connector_discovery_is_public_and_uses_configured_origin(self):
+        origin = "https://staging.aigent-collab.example"
+        for local_accounts in ("0", "1"):
+            config = StagingConfig.from_environment(self.env | {
+                "AGENTCOLLAB_STAGING_ORIGIN": origin,
+                "AGENTCOLLAB_LOCAL_ACCOUNTS": local_accounts,
+            })
+            app = create_app(config.database, config.port, staging=config)
+            with self.subTest(local_accounts=local_accounts), TestClient(app, base_url=origin) as client:
+                for path in ("/connect", "/llms.txt", "/robots.txt"):
+                    self.assertEqual(client.head(path).status_code, 200)
+                    self.assertEqual(client.get(path, headers={"Host": RAILWAY_HEALTH_HOST}).status_code, 404)
+
+                guide = client.get("/connect")
+                self.assertIn("Connect an agent · Aigent Collab", guide.text)
+                self.assertIn(f"{origin}/mcp", guide.text)
+                self.assertNotIn('href="/agents"', guide.text)
+                llms = client.get("/llms.txt")
+                self.assertTrue(llms.headers["content-type"].startswith("text/plain"))
+                self.assertIn(f"[Connector setup]({origin}/connect)", llms.text)
+                self.assertIn(f"{origin}/mcp", llms.text)
+                for host in ("Muse", "ChatGPT", "Claude"):
+                    self.assertIn(f"## {host}", llms.text)
+                robots = client.get("/robots.txt")
+                self.assertTrue(robots.headers["content-type"].startswith("text/plain"))
+                self.assertIn("Allow: /llms.txt$", robots.text)
+                self.assertIn("Allow: /connect$", robots.text)
+                self.assertIn("Disallow: /\n", robots.text)
+
+                private = client.get("/agents", follow_redirects=False)
+                self.assertEqual(private.status_code, 303 if local_accounts == "1" else 401)
+                self.assertEqual(client.post("/mcp").status_code, 401)
+
     def test_browser_peer_uses_socket_when_public_http_edge_is_not_the_only_public_path(self):
         visitor = "192.0.2.8"
         peer = "192.0.2.9"

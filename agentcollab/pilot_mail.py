@@ -21,15 +21,15 @@ class ResendPilotMail:
 
     def send_link(self, email, purpose, token, *, sender_address=None):
         if purpose == "invite":
-            subject = "Your AgentCollab pilot invitation"
+            subject = "Your Aigent Collab pilot invitation"
             action, path, expiry = "Accept your invitation", "/pilot/invite", "48 hours"
         else:
-            subject = "Sign in to AgentCollab"
+            subject = "Sign in to Aigent Collab"
             action, path, expiry = "Sign in", "/login/code", "15 minutes"
         # The code travels in the email, a URL fragment (never sent to the
         # server or its logs) and the form body; never in a query string.
         body = json.dumps({
-            "from": f"AgentCollab <{sender_address}>" if sender_address else self.sender,
+            "from": f"Aigent Collab <{sender_address}>" if sender_address else self.sender,
             "to": [email],
             "subject": subject,
             "text": f"{action}: {self.origin}{path}#code={token}\n\n"

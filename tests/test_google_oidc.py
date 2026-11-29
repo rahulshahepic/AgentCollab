@@ -353,7 +353,7 @@ class GoogleWebTests(unittest.TestCase):
             fake.overrides = {"sub": "google-subject-9"}
             callback = run_google_flow(self, member, fake)
             self.assertEqual(callback.headers["location"], "/login?error=google_not_linked")
-            self.assertIn("not linked to your AgentCollab account yet", member.get(callback.headers["location"]).text)
+            self.assertIn("not linked to your Aigent Collab account yet", member.get(callback.headers["location"]).text)
             # Signed in by email link, the member links Google explicitly.
             self.assertEqual(sign_in(member, origin, EMAILS[0]).status_code, 303)
             # Settings offers Connect Google for an address Google doesn't vouch for.

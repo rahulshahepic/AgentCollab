@@ -19,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from .accounts import SESSION_COOKIE, return_path
+from .connector_docs import CONNECTOR_DOC_PATHS
 
 STAGING_WORKSPACE = "railway-staging"
 # Extra main-navigation items for the signed-in account: Settings, and Admin for admins.
@@ -30,7 +31,7 @@ DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 EMAIL = re.compile(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}")
 DNS_HOST = re.compile(rf"(?:{DNS_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 PUBLIC_PATHS = {
-    "/health", "/mcp", "/.well-known/oauth-protected-resource/mcp",
+    *CONNECTOR_DOC_PATHS, "/health", "/mcp", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/register", "/token", "/revoke",
     "/auth/google/login", "/auth/google/callback",
 }
@@ -217,7 +218,7 @@ class StagingBoundary:
             return
         else:
             response = PlainTextResponse("Owner sign-in required", status_code=401, headers={
-                "WWW-Authenticate": 'Basic realm="AgentCollab staging"',
+                "WWW-Authenticate": 'Basic realm="Aigent Collab staging"',
                 "Cache-Control": "no-store",
             })
         await response(scope, receive, send)

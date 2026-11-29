@@ -210,7 +210,7 @@ class PilotOperations:
 def create_admin_mcp(config, operations, oauth=None):
     resource = f"{config.origin}{ADMIN_PATH}"
     server = FastMCP(
-        "AgentCollab Admin",
+        "Aigent Collab Admin",
         instructions="Administer staging accounts, invitations, admin roles and transactional mail. The /admin page offers the same actions.",
         streamable_http_path=ADMIN_PATH, stateless_http=True, json_response=True,
         max_request_body_size=16 * 1024,

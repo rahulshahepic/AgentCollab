@@ -89,7 +89,7 @@ class AdminMCPTests(unittest.TestCase):
                 result = self.tool(client, "send_invite", email=self.email)
             self.assertEqual(result["structuredContent"]["status"], "sent")
             contents, invite = self.code_from_mail(connection)
-            self.assertEqual(contents["from"], f"AgentCollab <{sender}>")
+            self.assertEqual(contents["from"], f"Aigent Collab <{sender}>")
             self.assertNotIn(invite, json.dumps(result))
             self.assertEqual(accept_invite(client, self.origin, invite).status_code, 303)
             self.assertEqual(self.post(client, "/agents", name="Fixture agent").status_code, 303)
@@ -102,7 +102,7 @@ class AdminMCPTests(unittest.TestCase):
             self.assertEqual(self.tool(client, "send_sign_in_link", email=self.email)
                              ["structuredContent"]["status"], "sent")
             contents, reset = self.code_from_mail(connection)
-            self.assertEqual(contents["from"], f"AgentCollab <{sender}>")
+            self.assertEqual(contents["from"], f"Aigent Collab <{sender}>")
             snapshot = self.tool(client, "get_pilot_operations")["structuredContent"]
             self.assertTrue(self.account(snapshot, self.email)["sign_in_pending"])
             self.assertEqual(snapshot["metrics"]["failing_mail_flows"], 0)
