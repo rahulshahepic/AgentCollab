@@ -175,7 +175,7 @@ class SingleSignInTests(unittest.TestCase):
         code = emailed_code(self.send, ADMIN_EMAIL, "signin")
         with patch("agentcollab.pilot_mail.HTTPSConnection") as https:
             https.return_value.getresponse.return_value.status = 200
-            REAL_SEND_LINK(ResendPilotMail("synthetic-key", "AgentCollab <a@example.test>", self.origin),
+            REAL_SEND_LINK(ResendPilotMail("synthetic-key", "Aigent Collab <a@example.test>", self.origin),
                            ADMIN_EMAIL, "signin", code)
             text = json.loads(https.return_value.request.call_args.kwargs["body"])["text"]
         link = urlsplit(re.search(r"https://\S+#code=\S+", text)[0])

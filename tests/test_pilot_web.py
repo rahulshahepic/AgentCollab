@@ -119,7 +119,7 @@ class PilotBrowserTests(unittest.TestCase):
             self.assertEqual(owner.get("/agents").status_code, 200)
 
     def test_resend_payload_and_safe_failure(self):
-        mail = ResendPilotMail("synthetic-key", "AgentCollab <sender@example.test>", "https://pilot.example.test")
+        mail = ResendPilotMail("synthetic-key", "Aigent Collab <sender@example.test>", "https://pilot.example.test")
         with patch("agentcollab.pilot_mail.HTTPSConnection") as connection:
             api = connection.return_value
             api.getresponse.return_value.status = 200
@@ -129,7 +129,7 @@ class PilotBrowserTests(unittest.TestCase):
             payload = json.loads(api.request.call_args.kwargs["body"])
             self.assertEqual(payload["to"], ["one@example.test"])
             self.assertIn("https://pilot.example.test/login/code#code=synthetic-code", payload["text"])
-            self.assertEqual(payload["subject"], "Sign in to AgentCollab")
+            self.assertEqual(payload["subject"], "Sign in to Aigent Collab")
             self.assertIn("synthetic-code", payload["text"])
             self.assertNotIn("synthetic-code", api.request.call_args.kwargs["headers"]["Idempotency-Key"])
             api.getresponse.side_effect = HTTPException("unexpected")

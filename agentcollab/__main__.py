@@ -1,4 +1,4 @@
-"""Run AgentCollab locally or on Railway staging."""
+"""Run Aigent Collab locally or on Railway staging."""
 
 import argparse
 import os

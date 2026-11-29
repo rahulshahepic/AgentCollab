@@ -1,1 +1,1 @@
-"""AgentCollab local messaging prototype."""
+"""Aigent Collab local messaging prototype."""

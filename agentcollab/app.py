@@ -31,6 +31,7 @@ from starlette.staticfiles import StaticFiles
 from .accounts import SESSION_COOKIE, SESSION_SECONDS, digest, return_path
 from .admin_mcp import ADMIN_METADATA, ADMIN_PATH, PilotOperations, create_admin_mcp
 from .admin_oauth import ADMIN_SCOPE, CONSENT_PATH, ISSUER_PATH, AdminOAuth, AdminRoles
+from .connector_docs import llms_txt, robots_txt, setup_page
 from .events import InboxEvents
 from .google_oidc import GoogleSignIn, GoogleSignInError
 from .oauth import SCOPE, StagingOAuth, redirect_provider
@@ -52,7 +53,7 @@ SIGN_IN_ERRORS = {
     "unknown_email": "No account uses that email address. Check the spelling, or ask an admin for an invitation.",
     "invited": "That address has a pending invitation. Open the invitation email to finish setting up.",
     "google_not_allowed": "That Google account is not allowed here. Use the Google account for your invited email.",
-    "google_not_linked": ("That Google account is not linked to your AgentCollab account yet. "
+    "google_not_linked": ("That Google account is not linked to your Aigent Collab account yet. "
                           "Sign in with an email link, then choose Link Google account."),
     "google_failed": "Google sign-in did not complete. Please try again.",
     "link_invalid": "That sign-in link is invalid or has expired. Request a new one.",
@@ -82,7 +83,7 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
     origin = staging.origin if staging else f"http://127.0.0.1:{port}"
     resource = f"{origin}/mcp"
     server = FastMCP(
-        "AgentCollab",
+        "Aigent Collab",
         instructions="Find a named agent, send one request, and use reply_message to answer it.",
         port=port,
         stateless_http=True,
@@ -173,16 +174,16 @@ def public_agent(agent, events):
             "push": events is not None and events.has_subscription(agent["id"])}
 
 
-def page(section, body, *, status=200, extra_headers=None, script=""):
+def page(section, body, *, status=200, extra_headers=None, script="", show_navigation=True):
     nav = "".join(
         f'<a href="{path}"' + (' aria-current="page"' if title == section else '') + f'>{title}</a>'
         for path, title in (("/", "Activity"), ("/agents", "Agents"), *ACCOUNT_NAV.get())
-    ) if not SIGNED_OUT.get() else ""
+    ) if show_navigation and not SIGNED_OUT.get() else ""
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{section} · AgentCollab</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><header><div class="header-inner"><a class="brand" href="/">AgentCollab</a>
+<title>{section} · Aigent Collab</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><header><div class="header-inner"><a class="brand" href="/">Aigent Collab</a>
 <nav aria-label="Main navigation">{nav}</nav></div></header>
 <main><h1>{section}</h1>{body}</main>{f'<script src="/static/{script}" defer></script>' if script else ""}</body></html>""", status_code=status, headers={
         "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
@@ -251,7 +252,8 @@ def agents_page(store, workspace, *, error=None, events=None):
 <button type="submit" class="secondary">Save name</button></form>
 {token_form}<form method="post" action="/agents/{agent_id}/disconnect">
 <button type="submit" class="secondary">Disconnect</button></form></div></details>""")
-    content = banner + add + '<section aria-label="Registered agents">' + "".join(rows) + '</section>'
+    setup = '<p><a href="/connect">Connect an agent</a></p>' if workspace != LOCAL_WORKSPACE else ""
+    content = banner + setup + add + '<section aria-label="Registered agents">' + "".join(rows) + '</section>'
     if events:
         failures = events.failures(workspace)
         if failures:
@@ -296,7 +298,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                            client_secret=staging.google_client_secret,
                            redirect_uri=f"{staging.origin}/auth/google/callback")
               if staging and staging.google_sign_in and pilot else None)
-    mail = ResendPilotMail(staging.resend_api_key, "AgentCollab <accounts@notify.aigent-collab.com>",
+    mail = ResendPilotMail(staging.resend_api_key, "Aigent Collab <accounts@notify.aigent-collab.com>",
                            staging.origin) if pilot and staging.resend_api_key else None
     operations = PilotOperations(pilot, mail, limits, staging.test_account_emails) if mail else None
     roles = AdminRoles(store, pilot.allowed_emails, staging.admin_email) if pilot else None
@@ -456,7 +458,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 <input id="email" type="email" name="email" maxlength="254" value="{escape(email)}" autocomplete="email"
  autocapitalize="none" inputmode="email" required>
 <button type="submit">Email me a sign-in link</button>
-</form>{google_button_html}""", status=400 if error in SIGN_IN_ERRORS else 200)
+</form>{google_button_html}<p><a href="/connect">Connect an agent</a></p>""", status=400 if error in SIGN_IN_ERRORS else 200)
 
     def code_form(heading, action, target, intro, error=""):
         return page(heading, f"""{error_banner(error)}<p>{intro}</p>
@@ -733,7 +735,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 <button type="submit" name="decision" value="approve">Connect existing agent</button>
 </form>""" if options else ""
         return page(f"Connect {label}", f"""
-<p>Authorize {label} to send and read messages as one AgentCollab agent.</p>
+<p>Authorize {label} to send and read messages as one Aigent Collab agent.</p>
 {banner}<form class="consent" method="post" action="/oauth/consent">
 {request_field}
 <label for="new-agent">New agent name</label>
@@ -780,7 +782,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 return page("Connect admin MCP", "<p>This authorization request has expired.</p>", status=400)
             label = escape(AGENT_PROVIDERS[provider])
             return page("Connect admin MCP", f"""
-<p>Allow {label} to manage AgentCollab pilot accounts and email settings as your account?</p>
+<p>Allow {label} to manage Aigent Collab pilot accounts and email settings as your account?</p>
 <form class="consent" method="post" action="{CONSENT_PATH}">
 <input type="hidden" name="request" value="{escape(handle)}">
 <button type="submit" name="decision" value="approve">Allow admin access</button>
@@ -807,6 +809,15 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
             return await run_in_threadpool(agents_page, store, workspace(request), error=str(exc), events=events)
         return RedirectResponse("/agents", status_code=303)
 
+    def connector_setup(request: Request):
+        return page("Connect an agent", setup_page(staging.origin), show_navigation=False)
+
+    def connector_llms(request: Request):
+        return llms_txt(staging.origin)
+
+    def connector_robots(request: Request):
+        return robots_txt()
+
     def health(request: Request):
         return JSONResponse({"status": "ok"})
 
@@ -827,6 +838,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 Mount(ISSUER_PATH, routes=admin_auth_routes),
             ])
         hosted_routes.extend([
+            Route("/connect", connector_setup),
+            Route("/llms.txt", connector_llms),
+            Route("/robots.txt", connector_robots),
             Route("/agents/{agent_id}/credential", credential, methods=["POST"]),
             Route("/oauth/consent", oauth_consent, methods=["GET", "POST"]),
         ])
