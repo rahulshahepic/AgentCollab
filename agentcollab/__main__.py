@@ -1,4 +1,4 @@
-"""Run AgentCollab locally or on Railway staging."""
+"""Run Aigent Collab locally or on Railway staging."""
 
 import argparse
 import os
@@ -21,7 +21,7 @@ def main():
     commands.add_parser("serve-staging", help="Run the authenticated Railway pilot")
     admin = commands.add_parser("admin-role", help="Bootstrap or recover a staging administrator")
     admin.add_argument("action", choices=["grant", "revoke"])
-    admin.add_argument("login", help="Existing owner username or enrolled pilot email")
+    admin.add_argument("login", help="Email of an enrolled account ")
     token = commands.add_parser("token", help="Issue or rotate a local agent token")
     token.add_argument("name")
     args = parser.parse_args()
@@ -39,7 +39,8 @@ def main():
             config = StagingConfig.from_environment(os.environ)
             if not config.admin_oauth:
                 raise ValueError("Enable staging admin OAuth first.")
-            roles = AdminRoles(Store(config.database), config.pilot_emails)
+            roles = AdminRoles(Store(config.database), config.pilot_emails + tuple(filter(None, [config.admin_email])),
+                               config.admin_email)
             roles.set_role(args.login, args.action == "grant")
             print("Staging admin role updated.")
         except (ValueError, StoreError) as error:

@@ -9,7 +9,6 @@ from starlette.concurrency import run_in_threadpool
 
 from .accounts import TOKEN
 from .oauth import ACCESS_SECONDS, GRANT_SECONDS, PendingConsent, StagingOAuth
-from .staging import STAGING_WORKSPACE
 from .store import StoreError
 
 ADMIN_SCOPE = "admin"
@@ -20,9 +19,11 @@ CONSENT_PATH = "/oauth/admin-consent"
 class AdminRoles:
     """Store authorization against internal principals, regardless of login provider."""
 
-    def __init__(self, store, pilot_emails):
+    def __init__(self, store, pilot_emails, configured_admin=""):
         self.store = store
         self.pilot_emails = frozenset(pilot_emails)
+        # AGENTCOLLAB_ADMIN_EMAIL: startup re-grants it, so a revoke must not pretend to succeed.
+        self.configured_admin = configured_admin.strip().lower()
 
     @staticmethod
     def active(db, principal):
@@ -31,10 +32,8 @@ class AdminRoles:
     def permits(self, db, principal):
         if not self.active(db, principal):
             return False
-        if principal == STAGING_WORKSPACE:
-            return db.execute("SELECT 1 FROM owner_account").fetchone() is not None
-        pilot = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (principal,)).fetchone()
-        return bool(pilot and pilot["email"] in self.pilot_emails)
+        account = db.execute("SELECT email FROM pilot_accounts WHERE workspace = ?", (principal,)).fetchone()
+        return bool(account and account["email"] in self.pilot_emails)
 
     def allows(self, principal):
         with self.store.session() as db:
@@ -52,16 +51,16 @@ class AdminRoles:
         with self.store.session(write=True) as db:
             if actor is not None and not self.permits(db, actor):
                 raise StoreError("An active admin role is required.")
-            owner = db.execute("SELECT username FROM owner_account").fetchone()
-            if owner and owner["username"].lower() == login:
-                principal = STAGING_WORKSPACE
-            else:
-                pilot = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (login,)).fetchone()
-                if not pilot or (enabled and login not in self.pilot_emails):
-                    raise StoreError("Choose an enrolled account.")
-                principal = pilot["workspace"]
+            account = db.execute("SELECT workspace FROM pilot_accounts WHERE email = ?", (login,)).fetchone()
+            if not account or (enabled and login not in self.pilot_emails):
+                raise StoreError("Choose an enrolled account.")
+            if not enabled and login == self.configured_admin:
+                raise StoreError("This admin is set by AGENTCOLLAB_ADMIN_EMAIL. Change that setting to remove it.")
+            principal = account["workspace"]
             if enabled:
                 db.execute("INSERT OR IGNORE INTO admin_roles VALUES (?)", (principal,))
+                # An explicit grant outlives a later change to AGENTCOLLAB_ADMIN_EMAIL.
+                db.execute("UPDATE admin_bootstrap SET from_setting = 0 WHERE principal = ?", (principal,))
             else:
                 self.require_replacement(db, principal)
                 self.revoke(db, principal, role=True)

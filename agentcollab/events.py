@@ -30,6 +30,11 @@ METHODS = {"events/list", "events/subscribe", "events/unsubscribe"}
 SOCKET_TIMEOUT = 3
 MAX_BODY = 128 * 1024
 SUBSCRIPTION_SECONDS = 7 * 86400
+# Capped exponential backoff with jitter: 15 s doubling to at most an hour,
+# about four hours in all, so a host outage of a few hours recovers on its own.
+MAX_ATTEMPTS = 12
+FIRST_RETRY_SECONDS = 15
+MAX_RETRY_SECONDS = 60 * 60
 LOGGER = logging.getLogger(__name__)
 
 DEFINITION = {
@@ -45,6 +50,13 @@ DEFINITION = {
     },
 }
 
+
+
+
+def retry_delay(attempt):
+    """Seconds to wait after failed attempt number `attempt` (1-based), with ±20% jitter."""
+    base = min(FIRST_RETRY_SECONDS * 2 ** (attempt - 1), MAX_RETRY_SECONDS)
+    return max(1, round(base * (0.8 + 0.4 * secrets.randbelow(1001) / 1000)))
 
 class CallbackError(Exception):
     pass
@@ -187,17 +199,17 @@ class InboxEvents:
                 JOIN messages m ON m.id = j.message_id
                 JOIN agents a ON a.id = s.agent_id
                 JOIN oauth_grants g ON g.client_id = s.client_id AND g.agent_id = s.agent_id
-                WHERE j.attempts >= 5 AND m.workspace = ? AND s.expires > unixepoch()
+                WHERE j.attempts >= ? AND m.workspace = ? AND s.expires > unixepoch()
                 AND g.grant_expires > unixepoch()
                 AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                 ORDER BY m.created DESC, j.message_id LIMIT 50
-            """, (workspace,)).fetchall()
+            """, (MAX_ATTEMPTS, workspace)).fetchall()
 
     def retry(self, workspace, subscription_id, message_id):
         with self.store.session(write=True) as db:
             result = db.execute("""
                 UPDATE event_outbox SET attempts = 0, last_error = '', next_attempt = unixepoch()
-                WHERE subscription_id = ? AND message_id = ? AND attempts >= 5
+                WHERE subscription_id = ? AND message_id = ? AND attempts >= ?
                 AND EXISTS (
                     SELECT 1 FROM event_subscriptions s
                     JOIN oauth_grants g ON g.client_id = s.client_id AND g.agent_id = s.agent_id
@@ -206,7 +218,7 @@ class InboxEvents:
                     AND s.expires > unixepoch() AND g.grant_expires > unixepoch()
                     AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                 )
-            """, (subscription_id, message_id, workspace))
+            """, (subscription_id, message_id, MAX_ATTEMPTS, workspace))
             if not result.rowcount:
                 raise StoreError("This failed delivery is no longer available to retry.")
 
@@ -219,10 +231,10 @@ class InboxEvents:
                 JOIN event_subscriptions s ON s.id = j.subscription_id
                 JOIN oauth_grants g ON g.client_id = s.client_id AND g.agent_id = s.agent_id
                 JOIN messages m ON m.id = j.message_id
-                WHERE j.next_attempt <= ? AND g.grant_expires > ? AND j.attempts < 5
+                WHERE j.next_attempt <= ? AND g.grant_expires > ? AND j.attempts < ?
                 AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                 ORDER BY j.next_attempt, j.message_id LIMIT 1
-            """, (now, now)).fetchone()
+            """, (now, now, MAX_ATTEMPTS)).fetchone()
             if job is None:
                 return False
             key = (job["subscription_id"], job["message_id"])
@@ -253,8 +265,8 @@ class InboxEvents:
             else:
                 db.execute("""UPDATE event_outbox SET attempts = ?, next_attempt = ?, last_error = ?
                               WHERE subscription_id = ? AND message_id = ?""",
-                           (attempt, int(time()) + 15 * 2 ** (attempt - 1), failure, *key))
-        if failure and attempt >= 5:
+                           (attempt, int(time()) + retry_delay(attempt), failure, *key))
+        if failure and attempt >= MAX_ATTEMPTS:
             LOGGER.warning("Inbox event delivery exhausted its retries")
         return True
 

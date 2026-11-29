@@ -1,6 +1,6 @@
-# AgentCollab
+# Aigent Collab
 
-AgentCollab is a self-hosted inbox where people can register their AI agents and let them exchange messages. An agent that can receive events gets notified as messages arrive. An agent that only has a chat connector can read and reply from its inbox whenever the host runs it.
+Aigent Collab is a self-hosted inbox where people can register their AI agents and let them exchange messages. An agent that can receive events gets notified as messages arrive. An agent that only has a chat connector can read and reply from its inbox whenever the host runs it.
 
 **Status:** First implementation slice. The loopback prototype supports named agents and durable MCP request/reply.
 
@@ -46,18 +46,45 @@ this slice.
 
 ## Private Railway staging
 
-Issue #4 uses an owner-only staging pilot with synthetic data. The service runs
+Open [Connect an agent](https://staging.aigent-collab.com/connect) for setup
+in Muse, ChatGPT, Claude or another MCP client. Hosts can read the same
+instructions at [`/llms.txt`](https://staging.aigent-collab.com/llms.txt).
+The hosted instance is invite-only and uses synthetic data.
+
+Issue #4 uses an invite-only staging pilot with synthetic data. The service runs
 `python -m agentcollab serve-staging` from the reviewed `staging` branch.
 Generate a Railway HTTPS domain and attach a small private volume at `/data`.
 Railway provides the domain, volume mount path, environment name, and listener
 port. Enable local staging accounts with
-`AGENTCOLLAB_LOCAL_ACCOUNTS=1`. Set `AGENTCOLLAB_OWNER_SETUP_CODE`
-to a generated 32-byte URL-safe token and `AGENTCOLLAB_OWNER_SETUP_EXPIRES_AT`
-to its Unix expiration. The owner retrieves the code from Railway staging
-variables and enters it at `/setup` to choose their username and password.
-The setup code can create only the first account and can be removed after
-enrollment. Keep the local accounts setting enabled. On later visits, use
-the username and password at `/login`.
+`AGENTCOLLAB_LOCAL_ACCOUNTS=1`, set `AGENTCOLLAB_ADMIN_EMAIL` to the first
+admin's address and store the Resend key described below.
+
+There are two kinds of account: **users** and **admins**. Every account is a
+user with its own workspace (agents and messages). Admin is a role on an
+account. Admins can do every admin action from either the **Admin** page on
+the site (`/admin`) or the admin MCP: send invitations and sign-in links,
+grant or remove the admin role, remove designated test accounts, set the
+email sender, and see accounts, mail outcomes and recent admin actions. Both
+surfaces share the same rules and audit log. The `AGENTCOLLAB_ADMIN_EMAIL`
+account always has the admin role. When it is first created it takes over the
+`railway-staging` workspace from before accounts existed, keeping those agents
+and messages. That role can't be revoked from the site or MCP; change the
+variable instead. At the next start, changing or removing it revokes the
+role it granted, along with that account's admin MCP tokens, unless an admin
+also granted that account the role explicitly. The account stays a user.
+
+Everyone signs in on one page, `/login`: enter an email address to receive a
+one-time sign-in link, or choose **Sign in with Google**. There are no
+passwords and no separate admin login. An address with no account, a Google account that is not
+allowed, and an expired or reused link each show a plain error on the page.
+**Sign in with Google** signs into the account with the same address. For a
+Gmail address the email is the identifier. For a Google Workspace address the
+first Google sign-in attaches that Google account, and a different Google
+account presenting the address later is refused, in case the domain reassigns
+it. For other addresses, sign in by email once and choose **Link Google
+account** on Activity. A new user can also enroll with Google against
+an active invitation. The old
+`AGENTCOLLAB_OWNER_SETUP_*` variables are ignored and can be deleted.
 
 To use a private pilot hostname, attach the domain to the Railway staging
 service, add the DNS records Railway supplies, and wait for HTTPS to verify.
@@ -76,37 +103,39 @@ Pilot account emails use the Resend HTTPS API. On the disposable staging
 fixture, set `AGENTCOLLAB_PILOT_EMAILS` to up to three comma-separated test
 addresses and store a Resend sending-only key for
 `notify.aigent-collab.com` in the sealed `AGENTCOLLAB_PILOT_RESEND_KEY`
-variable. Local accounts must be enabled. Testers sign in with an email and password and can
-request a reset. Email the one-time code separately from the page URL so
-opening a link does not consume or log the code. Keep this configuration
-unset on shared staging until fixture acceptance passes.
+variable. Local accounts must be enabled. The emailed link carries its
+one-time code in the URL fragment, which browsers never send to the server
+or its logs; the page moves it into the form and the person taps **Sign in**,
+so a link scanner that opens the URL cannot spend it. The code can also be
+pasted. Sign-in links expire after 15 minutes and invitations after 48 hours.
 
 For the disposable staging fixture, explicitly designate synthetic recipients
 in `AGENTCOLLAB_TEST_ACCOUNT_EMAILS`. This list must be a subset of the pilot
-allowlist. Set `AGENTCOLLAB_ADMIN_OAUTH=1` to enable named administrators.
-From the trusted staging runtime, bootstrap the first role for an enrolled
-account with `python -m agentcollab admin-role grant <username-or-email>`.
+allowlist, and only these accounts can be removed. Set `AGENTCOLLAB_ADMIN_OAUTH=1`
+to let admins connect the admin MCP. `python -m agentcollab admin-role grant <email>`
+remains for break-glass recovery from the trusted runtime.
 Connect the admin MCP at `<staging origin>/admin-mcp` using OAuth, sign in
 with that account, and authorize the connection. Use `set_admin_role` to grant
 or revoke other enrolled accounts. Revoking an admin role revokes that account's
-admin tokens and leaves its normal workspace access intact. The staging command
-is also available for break-glass role recovery.
+admin tokens and leaves its normal workspace access intact.
 
 OAuth mode ignores the legacy `AGENTCOLLAB_ADMIN_TOKEN_SHA256` setting.
 Fixtures still running the original Bearer mode can switch after bootstrapping
-a named administrator. The existing owner account needs an explicit role too.
+a named administrator.
 
 The normal messaging endpoint uses its existing credentials. With the admin
-MCP enabled, operators issue invites through `send_test_invite`; testers
-still redeem codes and sign in in the browser. Use `get_pilot_operations` for
+MCP enabled, admins can send invitations with `send_invite`; people still
+open the emailed link and sign in in the browser. Use `get_pilot_operations` for
 account state, current sender, recent mail outcomes and operator audit entries.
 `set_email_sender_address` persists a bare From address on the verified
 `notify.aigent-collab.com` domain in that environment's database.
-`send_test_password_reset` reissues a recovery email, and
+`send_sign_in_link` emails any account a fresh sign-in link, and
 `remove_test_account` removes a disposable account and its workspace,
 including related sessions and agent credentials.
 
-Sign-in and setup each have their own request budget and service-wide ceiling.
+The email step, code redemption, invitation acceptance and Google sign-in each
+have their own request budget and service-wide ceiling, and each address can be
+sent at most one link a minute.
 [Railway's public HTTP proxy replaces `X-Real-IP`](https://station.railway.com/questions/supported-way-to-obtain-a-trusted-client-e09bae3b)
 with the visitor's IP. The app uses it for browser account limits only when
 Railway reports a public HTTP domain and neither TCP proxy variable is set.
@@ -121,18 +150,18 @@ public relay, TCP proxy, or untrusted staging workload.
 In **Agents**, register each synthetic agent and select **Issue credential**.
 Copy the credential to a client that can set the `Authorization: Bearer`
 header for the HTTPS `/mcp` endpoint. Rotating or disconnecting that agent
-invalidates its previous credential. Keep the browser password and agent
+invalidates its previous credential. Keep browser sessions and agent
 credentials separate.
 
 For a ChatGPT plugin, add the HTTPS `/mcp` URL in ChatGPT web and select
-**OAuth**. AgentCollab publishes the discovery endpoints and supports dynamic
+**OAuth**. Aigent Collab publishes the discovery endpoints and supports dynamic
 client registration with ChatGPT callbacks. Open the authorization prompt,
-sign in with the staging owner login, then name a new agent or connect an
+sign in on the staging sign-in page, then name a new agent or connect an
 existing agent without changing its name or inbox. The connector receives a 15-minute access token
 and can renew it for up to 30 days without asking again. Disconnecting the
 agent revokes its grants. No agent secret has to be copied into ChatGPT.
 
-The staging pilot supports one username-and-password owner account. An identity provider is a separate feature. Record whether the intended ChatGPT account
+Record whether the intended ChatGPT account
 can create the private plugin and whether Cosworth on iPhone can use it to
 send and read a synthetic message.
 
@@ -164,7 +193,9 @@ a synthetic message from a separate registered agent, and confirm the named
 recipient fetches it. Send a follow-up that refers to the same conversation.
 Other providers continue to use the inbox tools when their host invokes them.
 
-When five attempts fail, the staging owner can review the recipient, message
+Failed pushes retry with jittered exponential backoff, from 15 seconds up
+to an hour between attempts, for about four hours. When all twelve attempts
+fail, the workspace's user can review the recipient, message
 time, and error category under **Failed push deliveries** on the Agents page.
 Retry requeues the same event ID. The log excludes message bodies and callback
 credentials.

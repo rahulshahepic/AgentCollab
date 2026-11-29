@@ -1,4 +1,4 @@
-"""Outbound mail for allowlisted pilot accounts."""
+"""Outbound sign-in and invitation mail for allowlisted accounts."""
 
 import json
 from http.client import HTTPSConnection, HTTPException
@@ -21,19 +21,20 @@ class ResendPilotMail:
 
     def send_link(self, email, purpose, token, *, sender_address=None):
         if purpose == "invite":
-            subject = "Your AgentCollab pilot invitation"
-            action, expiry = "Accept your invitation", "48 hours"
+            subject = "Your Aigent Collab pilot invitation"
+            action, path, expiry = "Accept your invitation", "/pilot/invite", "48 hours"
         else:
-            subject = "Reset your AgentCollab password"
-            action, expiry = "Reset your password", "30 minutes"
-        # Put the secret in the email and form body, never in a URL or access log.
+            subject = "Sign in to Aigent Collab"
+            action, path, expiry = "Sign in", "/login/code", "15 minutes"
+        # The code travels in the email, a URL fragment (never sent to the
+        # server or its logs) and the form body; never in a query string.
         body = json.dumps({
-            "from": f"AgentCollab <{sender_address}>" if sender_address else self.sender,
+            "from": f"Aigent Collab <{sender_address}>" if sender_address else self.sender,
             "to": [email],
             "subject": subject,
-            "text": f"{action} at {self.origin}/pilot/{purpose}.\n\n"
-                    f"Paste this one-time code: {token}\n\n"
-                    f"It expires in {expiry}. If you did not expect this email, you can ignore it.",
+            "text": f"{action}: {self.origin}{path}#code={token}\n\n"
+                    f"Or open {self.origin}{path} and paste this one-time code: {token}\n\n"
+                    f"It expires in {expiry} and works once. If you did not expect this email, you can ignore it.",
         }).encode()
         conn = HTTPSConnection("api.resend.com", timeout=5)
         try:

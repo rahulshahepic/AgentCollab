@@ -77,6 +77,24 @@ class MessagingTests(unittest.TestCase):
         self.assertIn("Check the &lt;draft&gt;.", activity)
         self.assertIn("Looks good.", activity)
 
+
+    def test_inbox_reports_read_and_replied_state(self):
+        request_id = self.send()["message_id"]
+        first = self.result(self.bob_token, "read_inbox")["messages"]
+        self.assertEqual([(item["id"], item["fetched_at"], item["replied"]) for item in first],
+                         [(request_id, None, False)])
+        # By default a second read returns only messages never fetched before.
+        self.assertEqual(self.result(self.bob_token, "read_inbox")["messages"], [])
+        everything = self.result(self.bob_token, "read_inbox", unread_only=False)["messages"]
+        self.assertIsNotNone(everything[0]["fetched_at"])
+        reply = self.result(self.bob_token, "reply_message", message_id=request_id, text="Done.")
+        answered = self.result(self.bob_token, "read_inbox", message_id=request_id)["messages"][0]
+        self.assertEqual((answered["replied"], answered["reply_id"]), (True, reply["message_id"]))
+        second = self.result(self.alice_token, "send_message", to_agent_id=self.bob,
+                             text="Another request", request_id="draft-2")
+        unread = self.result(self.bob_token, "read_inbox")["messages"]
+        self.assertEqual([item["id"] for item in unread], [second["message_id"]])
+
     def test_workspace_isolation_and_revocation(self):
         outsider, token = self.register("Outsider", workspace="elsewhere")
         self.assertEqual(self.result(token, "list_agents")["agents"], [])

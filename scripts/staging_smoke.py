@@ -15,6 +15,8 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from agentcollab.accounts import SESSION_COOKIE
+
 FIXTURE_ORIGIN = "https://agentcollab-fixture-staging.up.railway.app"
 CALLBACK = "https://chatgpt.com/connector/oauth/agentcollab-fixture-smoke"
 RUN_ID = re.compile(r"[0-9a-f]{16}")
@@ -43,16 +45,19 @@ def names(run_id):
     return f"Smoke credential {run_id}", f"Smoke OAuth {run_id}"
 
 
-async def login(web, username, password):
+async def login(web, session):
+    """Use a browser session the operator opened through the fixture's sign-in page.
+
+    Sign-in is by emailed link or Google only, so the runner borrows a
+    live session cookie (valid for 8 hours) instead of a password.
+    """
     health = expect(await web.get("/health"), 200, "Fixture health")
     require(health.json().get("status") == "ok", "Fixture health response")
     redirect = expect(await web.get("/"), 303, "Anonymous Activity")
     require(urlsplit(redirect.headers["location"]).path == "/login", "Anonymous Activity sign-in redirect")
     await reject_mcp(web)
-    expect(await web.post("/login", headers={"Origin": FIXTURE_ORIGIN}, data={
-        "username": username, "password": password,
-    }), 303, "Fixture owner sign-in")
-    expect(await web.get("/agents"), 200, "Authenticated Agents page")
+    web.cookies.set(SESSION_COOKIE, session, domain=urlsplit(FIXTURE_ORIGIN).hostname)
+    expect(await web.get("/agents"), 200, "Fixture session for the Agents page")
 
 
 async def reject_mcp(web, token=None):
@@ -177,10 +182,10 @@ async def disconnect(web, agent_id):
            "Disconnect fixture agent")
 
 
-async def run_smoke(origin, username, password, run_id, *, activity_only=False, transport=None):
+async def run_smoke(origin, session, run_id, *, activity_only=False, transport=None):
     require(RUN_ID.fullmatch(run_id) is not None, "Use the 16-character hexadecimal fixture run ID")
     async with fixture_client(origin, transport=transport) as web:
-        await login(web, username, password)
+        await login(web, session)
         if activity_only:
             await verify_activity(web, run_id)
             return
@@ -222,11 +227,10 @@ def main():
     run_id = args.verify_activity or secrets.token_hex(8)
     try:
         origin = os.environ.get("AGENTCOLLAB_FIXTURE_ORIGIN", "")
-        username = os.environ.get("AGENTCOLLAB_FIXTURE_TEST_USERNAME", "")
-        password = os.environ.get("AGENTCOLLAB_FIXTURE_TEST_PASSWORD", "")
-        require(username and password, "Supply the disposable fixture account via environment variables")
+        session = os.environ.get("AGENTCOLLAB_FIXTURE_SESSION", "")
+        require(session, "Supply a signed-in fixture session via AGENTCOLLAB_FIXTURE_SESSION")
         asyncio.run(asyncio.wait_for(
-            run_smoke(origin, username, password, run_id, activity_only=args.verify_activity is not None), timeout=90,
+            run_smoke(origin, session, run_id, activity_only=args.verify_activity is not None), timeout=90,
         ))
     except SmokeFailure as error:
         parser.exit(1, f"Smoke failed: {error}\n")

@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,8 +14,8 @@ from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
-from agentcollab.events import EVENT, InboxEvents
-from agentcollab.oauth import StagingOAuth
+from agentcollab.events import EVENT, MAX_ATTEMPTS, InboxEvents, retry_delay
+from agentcollab.oauth import REFRESH_GRACE_SECONDS, StagingOAuth
 from agentcollab.staging import STAGING_WORKSPACE, StagingConfig
 from agentcollab.store import Store
 
@@ -242,10 +243,13 @@ class StagingOAuthTests(unittest.TestCase):
                 outage = True
                 failed = self.result(self.rpc(self.other_token, "send_message", to_agent_id=self.agent,
                                               text="never shown in the delivery log", request_id="outage-test"))
-                for _ in range(5):
+                for attempt in range(1, MAX_ATTEMPTS + 1):
                     with self.store.session(write=True) as db:
                         db.execute("UPDATE event_outbox SET next_attempt = unixepoch()")
                     self.assertTrue(dispatcher.dispatch_one())
+                    if attempt < MAX_ATTEMPTS:
+                        # Only exhausted jobs are listed as failed (#39).
+                        self.assertEqual(dispatcher.failures(STAGING_WORKSPACE), [])
                 restarted = Store(config.database)
                 dispatcher = InboxEvents(restarted, StagingOAuth(restarted, self.resource),
                                          key, transport=receive)
@@ -439,14 +443,41 @@ class StagingOAuthTests(unittest.TestCase):
         refreshed = self.refresh(client_id, tokens["refresh_token"])
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
         rotated = refreshed.json()
-        self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
         self.assertEqual(self.rpc(tokens["access_token"]).status_code, 401)
+        # A host that lost the refresh response, or raced two refreshes,
+        # retries with the spent token inside the grace window and gets the
+        # same pair back; the first response keeps working (#38).
+        retried = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual((retried.json()["access_token"], retried.json()["refresh_token"]),
+                         (rotated["access_token"], rotated["refresh_token"]))
+        self.assertEqual(self.result(self.rpc(rotated["access_token"]))["identity"]["id"], self.agent)
+        # Outside the window the spent token is refused.
+        with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
+            self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
+        newest = self.refresh(client_id, rotated["refresh_token"])
+        self.assertEqual(newest.status_code, 200, newest.text)
+        # Once the pair has rotated again, the older token is stale even inside the window.
+        self.assertEqual(self.refresh(client_id, tokens["refresh_token"]).status_code, 400)
+        with patch("agentcollab.oauth.time", return_value=time() + REFRESH_GRACE_SECONDS + 1):
+            self.assertEqual(self.refresh(client_id, rotated["refresh_token"]).status_code, 400)
+        rotated = newest.json()
         self.assertEqual(self.result(self.rpc(rotated["access_token"]))["identity"]["id"], self.agent)
         revoke = self.client.post("/revoke", data={
             "client_id": client_id, "client_secret": "", "token": rotated["refresh_token"],
         })
         self.assertEqual(revoke.status_code, 200, revoke.text)
         self.assertEqual(self.rpc(rotated["access_token"]).status_code, 401)
+
+    def test_push_retry_schedule_is_capped_exponential_with_jitter(self):
+        bases = [min(15 * 2 ** (attempt - 1), 3600) for attempt in range(1, MAX_ATTEMPTS)]
+        for attempt, base in enumerate(bases, start=1):
+            delays = {retry_delay(attempt) for _ in range(40)}
+            self.assertTrue(all(0.8 * base - 1 <= delay <= 1.2 * base + 1 for delay in delays), (attempt, delays))
+            self.assertGreater(len(delays), 1)
+        self.assertEqual(max(bases), 3600)
+        # Retries cover an outage of several hours before a manual retry is needed.
+        self.assertGreater(0.8 * sum(bases), 3 * 3600)
 
     def test_deny_and_agent_disconnect(self):
         client_id = self.register().json()["client_id"]

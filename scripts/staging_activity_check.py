@@ -37,9 +37,8 @@ def main():
     try:
         require(RUN_ID.fullmatch(args.run_id) is not None, "Use a synthetic fixture run ID")
         require(os.environ.get("AGENTCOLLAB_FIXTURE_ORIGIN") == FIXTURE_ORIGIN, "Use the isolated fixture origin")
-        username = os.environ.get("AGENTCOLLAB_FIXTURE_TEST_USERNAME")
-        password = os.environ.get("AGENTCOLLAB_FIXTURE_TEST_PASSWORD")
-        require(username and password, "Supply the disposable fixture account via environment variables")
+        session = os.environ.get("AGENTCOLLAB_FIXTURE_SESSION")
+        require(session, "Supply a signed-in fixture session via AGENTCOLLAB_FIXTURE_SESSION")
 
         from playwright.sync_api import sync_playwright
 
@@ -48,14 +47,15 @@ def main():
                 executable_path=os.environ.get("AGENTCOLLAB_FIXTURE_CHROMIUM") or None,
             )
             try:
-                page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True,
+                                              has_touch=True)
+                context.add_cookies([{"name": "__Host-agentcollab-session", "value": session,
+                                      "url": f"{FIXTURE_ORIGIN}/", "secure": True, "httpOnly": True,
+                                      "sameSite": "Lax"}])
+                page = context.new_page()
                 page.set_default_timeout(8000)
-                page.goto(f"{FIXTURE_ORIGIN}/login", wait_until="domcontentloaded")
-                require(page.url == f"{FIXTURE_ORIGIN}/login", "Fixture sign-in page")
-                page.get_by_label("Username").fill(username)
-                page.get_by_label("Password").fill(password)
-                page.get_by_role("button", name="Sign in").click()
-                page.wait_for_url(f"{FIXTURE_ORIGIN}/")
+                page.goto(f"{FIXTURE_ORIGIN}/", wait_until="domcontentloaded")
+                require(page.url == f"{FIXTURE_ORIGIN}/", "Fixture session opens Activity")
                 verify_keyboard(page, args.run_id)
             finally:
                 browser.close()
