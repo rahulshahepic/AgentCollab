@@ -21,8 +21,10 @@ from starlette.responses import JSONResponse, PlainTextResponse, RedirectRespons
 from .accounts import SESSION_COOKIE, return_path
 
 STAGING_WORKSPACE = "railway-staging"
-# Whether the signed-in account is an admin, for page chrome such as the Admin nav link.
-SHOW_ADMIN_NAV = ContextVar("show_admin_nav", default=False)
+# Extra main-navigation items for the signed-in account: Settings, and Admin for admins.
+ACCOUNT_NAV = ContextVar("account_nav", default=())
+# Signed-out account pages (sign-in, invitation) show no main navigation.
+SIGNED_OUT = ContextVar("signed_out", default=False)
 RAILWAY_HEALTH_HOST = "healthcheck.railway.app"
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 EMAIL = re.compile(r"[^\s@,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}")
@@ -184,7 +186,11 @@ class StagingBoundary:
             await self.exchange(scope, headers, receive, send, resource_path)
             return
         elif path in PUBLIC_PATHS or path in self.admin_paths or (self.accounts and path in SIGN_IN_PATHS):
-            await self.app(scope, receive, send)
+            signed_out = SIGNED_OUT.set(bool(self.accounts) and path in SIGN_IN_PATHS)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                SIGNED_OUT.reset(signed_out)
             return
         elif self.accounts:
             request = Request(scope)
@@ -193,11 +199,12 @@ class StagingBoundary:
                 request.state.workspace = workspace
                 request.state.principal = workspace
                 request.state.admin = bool(self.roles) and await run_in_threadpool(self.roles.allows, workspace)
-                nav = SHOW_ADMIN_NAV.set(request.state.admin)
+                nav = ACCOUNT_NAV.set((("/settings", "Settings"),)
+                                      + ((("/admin", "Admin"),) if request.state.admin else ()))
                 try:
                     await self.app(scope, receive, send)
                 finally:
-                    SHOW_ADMIN_NAV.reset(nav)
+                    ACCOUNT_NAV.reset(nav)
                 return
             if scope["method"] in {"GET", "HEAD"}:
                 destination = return_path(request.url.path + ("?" + request.url.query if request.url.query else ""))
