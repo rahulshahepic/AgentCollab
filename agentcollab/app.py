@@ -49,7 +49,7 @@ from .rate_limits import (
 )
 from .routines import RoutineWorker, routine_targets
 from .staging import ACCOUNT_NAV, RAILWAY_HEALTH_HOST, SIGNED_OUT, STAGING_WORKSPACE, StagingBoundary, StagingConfig
-from .store import AGENT_PROVIDERS, Store, StoreError
+from .store import AGENT_PROVIDERS, MAX_ATTACHMENT_BYTES, Store, StoreError
 
 
 LOCAL_WORKSPACE = "local-preview"
@@ -234,10 +234,10 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def upload_attachment(filename: str, content_base64: str) -> dict[str, Any]:
-        """Upload a file up to 256 KiB. Include its ID in a new or continuing thread within an hour."""
+        """Upload a file up to 64 KiB. Include its ID in a new or continuing thread within an hour."""
         workspace, agent_id = caller()
-        if len(content_base64) > 4 * ((256 * 1024 + 2) // 3):
-            raise ToolError("Files must be no larger than 256 KiB.")
+        if len(content_base64) > 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3):
+            raise ToolError("Files must be no larger than 64 KiB.")
         try:
             content = b64decode(content_base64, validate=True)
         except (Base64Error, ValueError) as error:

@@ -21,6 +21,9 @@ AGENT_PROVIDERS = {
 }
 
 
+MAX_ATTACHMENT_BYTES = 64 * 1024
+
+
 class StoreError(ValueError):
     """A rejected action with a message safe to show to the caller."""
 
@@ -531,8 +534,8 @@ class Store:
     def upload_attachment(self, workspace, agent_id, name, content):
         if not 1 <= len(name) <= 180 or any(ord(char) < 32 or char in "/\\" for char in name):
             raise StoreError("Choose a plain filename of at most 180 characters.")
-        if not 1 <= len(content) <= 256 * 1024:
-            raise StoreError("Files must be between 1 byte and 256 KiB.")
+        if not 1 <= len(content) <= MAX_ATTACHMENT_BYTES:
+            raise StoreError("Files must be between 1 byte and 64 KiB.")
         with self.session(write=True) as db:
             self.active_agent(db, workspace, agent_id)
             db.execute("DELETE FROM attachments WHERE workspace = ? AND message_id IS NULL "

@@ -83,6 +83,11 @@ class RoutineWorker:
                 LEFT JOIN routine_sessions s ON s.thread_id = m.thread_id AND s.agent_id = m.recipient
                 WHERE d.state = 'queued' AND d.due <= unixepoch()
                   AND a.disconnected = 0 AND a.paused = 0
+                  AND a.workspace = m.workspace
+                  AND (a.token_hash IS NOT NULL OR EXISTS (
+                      SELECT 1 FROM oauth_grants g
+                      WHERE g.agent_id = a.id AND g.grant_expires > unixepoch()
+                  ))
                   AND NOT EXISTS (SELECT 1 FROM delivery_control WHERE id = 1 AND paused = 1)
                   AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                   AND NOT EXISTS (

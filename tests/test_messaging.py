@@ -1,12 +1,13 @@
 import json
 import unittest
+from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from starlette.testclient import TestClient
 
 from agentcollab.app import LOCAL_WORKSPACE, create_app
-from agentcollab.store import Store
+from agentcollab.store import MAX_ATTACHMENT_BYTES, Store
 
 
 class MessagingTests(unittest.TestCase):
@@ -78,6 +79,16 @@ class MessagingTests(unittest.TestCase):
         self.assertIn("Check the &lt;draft&gt;.", activity)
         self.assertIn("Looks good.", activity)
 
+
+    def test_maximum_upload_fits_mcp_http_envelope(self):
+        content = b64encode(b"x" * MAX_ATTACHMENT_BYTES).decode()
+        uploaded = self.result(self.alice_token, "upload_attachment", filename="boundary.bin",
+                               content_base64=content)
+        self.assertEqual(uploaded["size"], MAX_ATTACHMENT_BYTES)
+        oversized = b64encode(b"x" * (MAX_ATTACHMENT_BYTES + 1)).decode()
+        error = self.tool(self.alice_token, "upload_attachment", filename="oversized.bin",
+                          content_base64=oversized)
+        self.assertTrue(error["isError"])
 
     def test_parallel_threads_replay_and_attachment_permissions(self):
         _, eve_token = self.register("Observer")

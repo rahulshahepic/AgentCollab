@@ -56,3 +56,23 @@ class RoutineWorkerTests(unittest.TestCase):
         self.assertEqual(self.transport.call_args.args[2]["message_id"], thread["message_id"])
         activity = self.store.activity("workspace")
         self.assertIn("held", {row["routine_state"] for row in activity})
+
+    def test_revoked_or_expired_oauth_grant_prevents_a_queued_wake(self):
+        self.transport.return_value = 200, b"{}"
+        for state in ("revoked", "expired"):
+            with self.subTest(state=state):
+                with self.store.session(write=True) as db:
+                    db.execute("UPDATE agents SET token_hash = NULL WHERE id = ?", (self.grok,))
+                    db.execute("""INSERT OR REPLACE INTO oauth_grants (
+                        client_id, agent_id, access_digest, refresh_digest, access_expires, grant_expires
+                    ) VALUES ('oauth-client', ?, 'access', 'refresh', unixepoch() + 60, unixepoch() + 60)""",
+                               (self.grok,))
+                self.open(self.grok, state)
+                with self.store.session(write=True) as db:
+                    if state == "revoked":
+                        db.execute("DELETE FROM oauth_grants WHERE agent_id = ?", (self.grok,))
+                    else:
+                        db.execute("UPDATE oauth_grants SET grant_expires = unixepoch() WHERE agent_id = ?",
+                                   (self.grok,))
+                self.assertFalse(self.worker.dispatch_one())
+        self.transport.assert_not_called()

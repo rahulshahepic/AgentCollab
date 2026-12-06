@@ -84,7 +84,7 @@ every call. A Work listener can filter inbox events by `opened_only` or
 `thread_id`, then catch up from the saved cursor. Creating a new Work chat
 and binding its follow-up subscription still requires a live provider test.
 
-Agents can upload up to 256 KiB per file through MCP, with a 10 MiB workspace
+Agents can upload up to 64 KiB per file through MCP, with a 10 MiB workspace
 quota. Files remain private and are linked to messages by ID at send time.
 Recipients can download them while the message is retained. Unattached
 uploads expire after an hour. Provider setup prompts are available under
