@@ -143,7 +143,7 @@ class StagingOAuthTests(unittest.TestCase):
         old_access = old_grant["access_token"]
         old_consent = self.authorize(old_client).headers["location"]
         with self.store.session(write=True) as db:
-            db.execute("""INSERT INTO event_subscriptions VALUES
+            db.execute("""INSERT INTO event_subscriptions (id, client_id, agent_id, url, secret, expires) VALUES
                           ('old', ?, ?, 'https://connectors.api.openai.com/test', X'00', unixepoch() + 600)""",
                        (old_client, self.agent))
         message_id = self.store.send(STAGING_WORKSPACE, self.other, self.agent, "queued fixture", "origin-change")
@@ -240,6 +240,27 @@ class StagingOAuthTests(unittest.TestCase):
                 self.assertEqual(deliveries[0], deliveries[1])
                 self.assertEqual(deliveries[0]["data"], {"message_id": sent["message_id"]})
                 self.assertFalse(dispatcher.dispatch_one())
+
+                opener = options | {"arguments": {"opened_only": True}}
+                opener_id = call("events/subscribe", opener).json()["result"]["id"]
+                first = self.store.send_thread(STAGING_WORKSPACE, self.other, "First", "thread-1",
+                                               recipient=self.agent)
+                filtered = options | {"arguments": {"thread_id": first["thread_id"]}}
+                thread_sub = call("events/subscribe", filtered).json()["result"]["id"]
+                followup = self.store.send_thread(STAGING_WORKSPACE, self.other, "Follow-up", "thread-more",
+                                                  thread_id=first["thread_id"])
+                second = self.store.send_thread(STAGING_WORKSPACE, self.other, "Second", "thread-2",
+                                                recipient=self.agent)
+                with self.store.session() as db:
+                    scoped = {(row["subscription_id"], row["message_id"]) for row in db.execute(
+                        "SELECT subscription_id, message_id FROM event_outbox WHERE subscription_id != ?", (sub,)
+                    )}
+                self.assertEqual(scoped, {(opener_id, first["message_id"]), (opener_id, second["message_id"]),
+                                          (thread_sub, followup["message_id"])})
+                while dispatcher.dispatch_one():
+                    pass
+                for subscription in (opener, filtered):
+                    self.assertIn("result", call("events/unsubscribe", subscription).json())
 
                 outage = True
                 failed = self.result(self.rpc(self.other_token, "send_message", to_agent_id=self.agent,

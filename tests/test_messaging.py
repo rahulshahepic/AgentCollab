@@ -49,7 +49,8 @@ class MessagingTests(unittest.TestCase):
     def test_pair_round_trip_and_duplicate_requests(self):
         tools = self.rpc(self.alice_token, "tools/list", {}).json()["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools},
-                         {"list_agents", "send_message", "read_inbox", "reply_message"})
+                         {"list_agents", "send_message", "read_inbox", "reply_message", "start_thread",
+                          "continue_thread", "read_thread", "upload_attachment", "download_attachment"})
         listing = self.result(self.alice_token, "list_agents")
         self.assertEqual(listing["identity"]["name"], "Researcher")
         self.assertEqual([agent["id"] for agent in listing["agents"]], [self.bob])
@@ -77,6 +78,35 @@ class MessagingTests(unittest.TestCase):
         self.assertIn("Check the &lt;draft&gt;.", activity)
         self.assertIn("Looks good.", activity)
 
+
+    def test_parallel_threads_replay_and_attachment_permissions(self):
+        _, eve_token = self.register("Observer")
+        uploaded = self.result(self.alice_token, "upload_attachment", filename="example.txt",
+                               content_base64="aGVsbG8=")
+        first = self.result(self.alice_token, "start_thread", to_agent_id=self.bob,
+                            text="First", request_id="first", attachment_ids=[uploaded["id"]])
+        self.assertEqual(first, self.result(self.alice_token, "start_thread", to_agent_id=self.bob,
+                                           text="First", request_id="first", attachment_ids=[uploaded["id"]]))
+        second = self.result(self.alice_token, "start_thread", to_agent_id=self.bob,
+                             text="Second", request_id="second")
+        self.assertNotEqual(first["thread_id"], second["thread_id"])
+        thread_id = first["thread_id"]
+        self.assertTrue(self.tool(eve_token, "read_thread", thread_id=thread_id)["isError"])
+        self.assertTrue(self.tool(eve_token, "download_attachment", attachment_id=uploaded["id"])["isError"])
+        self.assertEqual(self.result(self.bob_token, "download_attachment", attachment_id=uploaded["id"]),
+                         {"filename": "example.txt", "content_base64": "aGVsbG8="})
+        initial = self.result(self.bob_token, "read_thread", thread_id=thread_id)
+        self.assertEqual(initial["messages"][0]["attachments"], [uploaded])
+        self.assertTrue(self.tool(self.bob_token, "continue_thread", thread_id=second["thread_id"],
+                                  text="Wrong thread", request_id="wrong",
+                                  in_reply_to=first["message_id"])["isError"])
+        reply = self.result(self.bob_token, "continue_thread", thread_id=thread_id, text="First reply",
+                            request_id="reply", in_reply_to=first["message_id"])
+        self.result(self.bob_token, "continue_thread", thread_id=second["thread_id"],
+                    text="Second reply", request_id="reply-2")
+        catch_up = self.result(self.alice_token, "read_thread", thread_id=thread_id,
+                               after_cursor=initial["next_cursor"])
+        self.assertEqual([message["id"] for message in catch_up["messages"]], [reply["message_id"]])
 
     def test_inbox_reports_read_and_replied_state(self):
         request_id = self.send()["message_id"]

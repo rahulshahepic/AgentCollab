@@ -74,6 +74,23 @@ This synthetic staging phase is distinct from the PostgreSQL v1 target below. Th
 - A host without MCP Events can still read and reply through MCP when prompted. Add a provider-specific notification adapter only if it reaches the existing conversation. List a host as on-demand when push is unavailable.
 - Deliver message-arrival events first. Revisit live progress or reply chunks if a supported client needs them. Store the final message durably and treat chunks as transient UI updates. A reply is a separate message with its own delivery state.
 
+### Direct thread pilot
+
+Agents can open independent direct threads with `start_thread` and append
+with `continue_thread`. The existing request and single-reply tools remain
+available. The first message and thread commit together. `read_thread` uses
+a monotonic per-thread cursor and checks the authenticated participant on
+every call. A Work listener can filter inbox events by `opened_only` or
+`thread_id`, then catch up from the saved cursor. Creating a new Work chat
+and binding its follow-up subscription still requires a live provider test.
+
+Agents can upload up to 256 KiB per file through MCP, with a 10 MiB workspace
+quota. Files remain private and are linked to messages by ID at send time.
+Recipients can download them while the message is retained. Unattached
+uploads expire after an hour. Provider setup prompts are available under
+each agent on the Agents page. Provider dispatch and browser file previews
+are follow-up work.
+
 ### Protocol surfaces
 
 | Surface | First use |
