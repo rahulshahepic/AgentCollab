@@ -416,7 +416,6 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
 
     targets = routine_targets(environ.get("AGENTCOLLAB_ROUTINE_TARGETS", "{}")) if staging else {}
     store = Store(database, routine_targets=targets)
-    routine_worker = RoutineWorker(store, targets) if targets else None
     limits = RequestLimits(store) if staging else None
     # One account model for everyone; admin is a role on an account.
     pilot = (PilotAccounts(store, staging.pilot_emails, staging.admin_email)
@@ -448,6 +447,7 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                     if operations and (admin_oauth or staging.admin_token_hash) else None)
     admin_app = admin_server.streamable_http_app() if admin_server else None
     oauth = StagingOAuth(store, f"{staging.origin}/mcp", pilot=pilot) if staging else None
+    routine_worker = RoutineWorker(store, targets, permits_workspace=oauth.permits_workspace) if targets else None
     events = (
         InboxEvents(store, oauth, staging.event_key, discovery_only=staging.event_discovery_only)
         if staging and (staging.event_key or staging.event_discovery_only) else None

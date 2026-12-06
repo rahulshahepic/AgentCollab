@@ -63,9 +63,10 @@ def claude_followup(session_id, message):
 
 
 class RoutineWorker:
-    def __init__(self, store, targets, *, transport=post, followup=claude_followup):
+    def __init__(self, store, targets, *, permits_workspace, transport=post, followup=claude_followup):
         self.store = store
         self.targets = targets
+        self.permits_workspace = permits_workspace
         self.transport = transport
         self.followup = followup
 
@@ -76,7 +77,7 @@ class RoutineWorker:
             db.execute("""UPDATE routine_deliveries SET state = 'held', status = 'interrupted'
                           WHERE state = 'sending' AND due <= unixepoch()""")
             job = db.execute("""
-                SELECT d.message_id, d.attempts, m.thread_id, m.recipient,
+                SELECT d.message_id, d.attempts, m.thread_id, m.recipient, m.workspace,
                        a.provider, s.provider_session_id
                 FROM routine_deliveries d JOIN messages m ON m.id = d.message_id
                 JOIN agents a ON a.id = m.recipient
@@ -98,6 +99,10 @@ class RoutineWorker:
                 ORDER BY d.due, m.created, m.thread_sequence LIMIT 1
             """).fetchone()
             if job:
+                if not self.permits_workspace(db, job["workspace"]):
+                    db.execute("""UPDATE routine_deliveries SET state = 'held', status = 'workspace_unavailable'
+                                  WHERE message_id = ?""", (job["message_id"],))
+                    return None
                 db.execute("""UPDATE routine_deliveries SET state = 'sending', due = unixepoch() + 120,
                               attempts = attempts + 1 WHERE message_id = ?""", (job["message_id"],))
         return job

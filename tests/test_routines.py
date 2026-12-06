@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
+from agentcollab.oauth import StagingOAuth
+from agentcollab.pilot_accounts import PilotAccounts
 from agentcollab.routines import RoutineWorker, routine_targets
 from agentcollab.store import Store
 
@@ -25,7 +27,8 @@ class RoutineWorkerTests(unittest.TestCase):
         self.store = Store(path, routine_targets=self.targets)
         self.transport = Mock()
         self.followup = Mock(return_value=0)
-        self.worker = RoutineWorker(self.store, self.targets, transport=self.transport, followup=self.followup)
+        self.worker = RoutineWorker(self.store, self.targets, permits_workspace=lambda db, workspace: True,
+                                    transport=self.transport, followup=self.followup)
 
     def open(self, recipient, key):
         return self.store.send_thread("workspace", self.sender, "private test data", key, recipient=recipient)
@@ -76,3 +79,23 @@ class RoutineWorkerTests(unittest.TestCase):
                                    (self.grok,))
                 self.assertFalse(self.worker.dispatch_one())
         self.transport.assert_not_called()
+
+    def test_removal_from_pilot_allowlist_blocks_queued_wake_with_live_credential(self):
+        email = "owner@example.com"
+        allowed = PilotAccounts(self.store, [email])
+        with self.store.session(write=True) as db:
+            db.execute("INSERT INTO pilot_accounts (email, workspace, password_hash) VALUES (?, ?, '')",
+                       (email, "workspace"))
+            self.assertTrue(allowed.permits_workspace(db, "workspace"))
+        thread = self.open(self.grok, "pilot-job")
+        removed = PilotAccounts(self.store, [])
+        oauth = StagingOAuth(self.store, "https://staging.example.com/mcp", pilot=removed)
+        worker = RoutineWorker(self.store, self.targets, permits_workspace=oauth.permits_workspace,
+                               transport=self.transport, followup=self.followup)
+        self.assertFalse(worker.dispatch_one())
+        self.transport.assert_not_called()
+        with self.store.session() as db:
+            self.assertTrue(db.execute("SELECT token_hash FROM agents WHERE id = ?", (self.grok,)).fetchone()[0])
+            delivery = db.execute("SELECT state, status FROM routine_deliveries WHERE message_id = ?",
+                                  (thread["message_id"],)).fetchone()
+        self.assertEqual(tuple(delivery), ("held", "workspace_unavailable"))
