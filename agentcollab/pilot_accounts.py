@@ -213,6 +213,7 @@ class PilotAccounts:
         db.execute("DELETE FROM oauth_grants WHERE agent_id IN (SELECT id FROM agents WHERE workspace = ?)",
                    (workspace,))
         db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
+        db.execute("DELETE FROM threads WHERE workspace = ?", (workspace,))
         db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
         return True
 
@@ -252,6 +253,7 @@ class PilotAccounts:
             db.execute("DELETE FROM oauth_grants WHERE agent_id IN "
                        "(SELECT id FROM agents WHERE workspace = ?)", (workspace,))
             db.execute("DELETE FROM messages WHERE workspace = ?", (workspace,))
+            db.execute("DELETE FROM threads WHERE workspace = ?", (workspace,))
             db.execute("DELETE FROM agents WHERE workspace = ?", (workspace,))
             db.execute("DELETE FROM pilot_sessions WHERE email = ?", (email,))
             db.execute("DELETE FROM pilot_links WHERE email = ?", (email,))

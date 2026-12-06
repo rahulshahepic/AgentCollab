@@ -41,7 +41,7 @@ DEFINITION = {
     "name": EVENT,
     "description": "A direct message or reply arrived for the connected agent. Fetch it with read_inbox.",
     "delivery": ["webhook"],
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "inputSchema": {"type": "object", "properties": {"thread_id": {"type": "string"}, "opened_only": {"type": "boolean"}}, "additionalProperties": False},
     "payloadSchema": {
         "type": "object",
         "properties": {"message_id": {"type": "string"}},
@@ -137,13 +137,17 @@ class InboxEvents:
         }, body)
 
     @staticmethod
-    def subscription_id(token, url):
+    def subscription_id(token, url, thread_id=None, opened_only=False):
         identity = f"{token.client_id}\n{token.claims['agent_id']}\n{url}"
+        if thread_id is not None:
+            identity += f"\n{thread_id}"
+        if opened_only:
+            identity += "\nopened_only"
         return "sub_" + hashlib.sha256(identity.encode()).hexdigest()
 
-    def subscribe(self, token, url, key):
+    def subscribe(self, token, url, key, thread_id=None, opened_only=False):
         agent_id = token.claims["agent_id"]
-        subscription_id = self.subscription_id(token, url)
+        subscription_id = self.subscription_id(token, url, thread_id, opened_only)
         challenge = secrets.token_urlsafe(32)
         status, body = self.signed_post(url, key, subscription_id, "verify_" + secrets.token_hex(16),
                                         {"type": "verification", "challenge": challenge})
@@ -159,16 +163,22 @@ class InboxEvents:
             grant = self.oauth.grant(db, self.store.hash_token(token.token))
             if not grant or grant["agent_id"] != agent_id:
                 raise CallbackError("grant_expired")
+            if thread_id is not None:
+                try:
+                    self.store.thread_for_agent(db, token.subject, agent_id, thread_id)
+                except StoreError as exc:
+                    raise CallbackError("thread_unavailable") from exc
             expires = min(expires, grant["grant_expires"])
             db.execute("DELETE FROM event_subscriptions WHERE expires <= ?", (now,))
             if db.execute("""SELECT count(*) FROM event_subscriptions
-                             WHERE agent_id = ? AND id != ?""", (agent_id, subscription_id)).fetchone()[0] >= 4:
+                             WHERE agent_id = ? AND id != ? AND (thread_id IS NULL) = ?""",
+                          (agent_id, subscription_id, thread_id is None)).fetchone()[0] >= (4 if thread_id is None else 20):
                 raise CallbackError("subscription_limit")
             db.execute("""
-                INSERT INTO event_subscriptions (id, client_id, agent_id, url, secret, expires)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO event_subscriptions (id, client_id, agent_id, url, secret, expires, thread_id, opened_only)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET secret = excluded.secret, expires = excluded.expires
-            """, (subscription_id, token.client_id, agent_id, url, self.encryption.encrypt(key), expires))
+            """, (subscription_id, token.client_id, agent_id, url, self.encryption.encrypt(key), expires, thread_id, opened_only))
         return {"id": subscription_id, "refreshBefore": datetime.fromtimestamp(expires, UTC).isoformat(),
                 "cursor": None, "truncated": False}
 
@@ -309,14 +319,23 @@ class InboxEvents:
         if method == "events/list":
             return respond(result={"events": [DEFINITION]})
         delivery = params.get("delivery")
-        if (params.get("name") != EVENT or params.get("arguments", {}) != {} or params.get("cursor") is not None
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict) or arguments.keys() - {"thread_id", "opened_only"}:
+            return fail(-32602, "Use thread_id as the inbox event filter.")
+        thread_id = arguments.get("thread_id")
+        opened_only = arguments.get("opened_only", False)
+        if not isinstance(opened_only, bool) or (opened_only and thread_id is not None):
+            return fail(-32602, "Use either a thread ID or the new-thread filter.")
+        if "thread_id" in arguments and (not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 100):
+            return fail(-32602, "Invalid thread ID.")
+        if (params.get("name") != EVENT or params.get("cursor") is not None
                 or not isinstance(delivery, dict) or delivery.get("mode") != "webhook"):
             return fail(-32602, "Use the connected inbox event and webhook delivery.")
         url = delivery.get("url")
         if not isinstance(url, str):
             return fail(-32602, "A callback URL is required.")
         if method == "events/unsubscribe":
-            return respond(result=await run_in_threadpool(self.unsubscribe, token, self.subscription_id(token, url)))
+            return respond(result=await run_in_threadpool(self.unsubscribe, token, self.subscription_id(token, url, thread_id, opened_only)))
         secret = delivery.get("secret")
         if not isinstance(secret, str) or not secret.startswith("whsec_"):
             return fail(-32602, "A signing secret is required.")
@@ -335,7 +354,7 @@ class InboxEvents:
             return fail(-32015, "Callback recorded for staging review. No subscription was created.",
                         reason="staging_callback_discovery")
         try:
-            result = await run_in_threadpool(self.subscribe, token, url, key)
+            result = await run_in_threadpool(self.subscribe, token, url, key, thread_id, opened_only)
         except (CallbackError, ValueError) as exc:
             return fail(-32015, "Callback subscription rejected.",
                         reason=str(exc) if isinstance(exc, CallbackError) else "invalid_url")

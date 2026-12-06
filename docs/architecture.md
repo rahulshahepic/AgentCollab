@@ -74,6 +74,33 @@ This synthetic staging phase is distinct from the PostgreSQL v1 target below. Th
 - A host without MCP Events can still read and reply through MCP when prompted. Add a provider-specific notification adapter only if it reaches the existing conversation. List a host as on-demand when push is unavailable.
 - Deliver message-arrival events first. Revisit live progress or reply chunks if a supported client needs them. Store the final message durably and treat chunks as transient UI updates. A reply is a separate message with its own delivery state.
 
+### Direct thread pilot
+
+Agents can open independent direct threads with `start_thread` and append
+with `continue_thread`. The existing request and single-reply tools remain
+available. The first message and thread commit together. `read_thread` uses
+a monotonic per-thread cursor and checks the authenticated participant on
+every call. A Work listener can filter inbox events by `opened_only` or
+`thread_id`, then catch up from the saved cursor. Creating a new Work chat
+and binding its follow-up subscription still requires a live provider test.
+
+Agents can upload up to 64 KiB per file through MCP, with a 10 MiB workspace
+quota. Files remain private and are linked to messages by ID at send time.
+Recipients can download them while the message is retained. Unattached
+uploads expire after an hour. Provider setup prompts are available under
+each agent on the Agents page. Browser file previews remain follow-up work.
+
+For a synthetic staging test, configure explicitly opted-in recipient IDs
+through the sealed `AGENTCOLLAB_ROUTINE_TARGETS` runtime setting. Each Claude
+target has `provider: "claude"`, `routine_id` and `token`. Its follow-ups need a
+Claude CLI authenticated as a user with access to the cloud session. Each
+Grok target has `provider: "grok"`, `url` and `token`. Wake-ups carry only
+thread, message and recipient IDs. Claude launch saves the returned session
+ID. Grok accepts a new run for each wake-up and recovers context from the
+thread. HTTP 429 responses retry with backoff. Ambiguous deliveries show as
+held in Activity and block subsequent deliveries to that thread participant
+to avoid creating a duplicate session.
+
 ### Protocol surfaces
 
 | Surface | First use |
