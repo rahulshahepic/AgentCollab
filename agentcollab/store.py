@@ -26,8 +26,9 @@ class StoreError(ValueError):
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, routine_targets=()):
         self.path = path
+        self.routine_targets = frozenset(routine_targets)
         with self.session() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS agents (
@@ -139,6 +140,24 @@ class Store:
             """)
             db.execute("CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id)")
             db.execute("CREATE INDEX IF NOT EXISTS attachments_owner ON attachments(workspace, owner)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS routine_deliveries (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    due INTEGER NOT NULL DEFAULT (unixepoch()),
+                    status TEXT
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS routine_due ON routine_deliveries(state, due)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS routine_sessions (
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    provider_session_id TEXT NOT NULL,
+                    PRIMARY KEY(thread_id, agent_id)
+                )
+            """)
             message_columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
             if "thread_id" not in message_columns:
                 db.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT REFERENCES threads(id)")
@@ -463,6 +482,8 @@ class Store:
                 (message_id, workspace, sender, recipient, text, request_key,
                  thread_id, sequence, intent, in_reply_to),
             )
+            if recipient in self.routine_targets:
+                db.execute("INSERT INTO routine_deliveries (message_id) VALUES (?)", (message_id,))
             for attachment_id in attachment_ids:
                 updated = db.execute(
                     """UPDATE attachments SET message_id = ? WHERE id = ? AND workspace = ? AND owner = ?
@@ -634,9 +655,11 @@ class Store:
         with self.session() as db:
             return [dict(row) for row in db.execute(f"""
                 SELECT m.id, a.name AS sender, b.name AS recipient, m.body, m.created,
-                       m.fetched, r.body AS reply, r.created AS replied_at
+                       m.fetched, r.body AS reply, r.created AS replied_at,
+                       d.state AS routine_state, d.status AS routine_status
                 FROM messages m JOIN agents a ON a.id = m.sender JOIN agents b ON b.id = m.recipient
                 LEFT JOIN messages r ON r.reply_to = m.id
+                LEFT JOIN routine_deliveries d ON d.message_id = m.id
                 WHERE m.workspace = ? AND m.reply_to IS NULL
                     AND m.created > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
                     {cursor}

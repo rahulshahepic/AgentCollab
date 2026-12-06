@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from time import time
 from html import escape
 from logging import getLogger
+from os import environ
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode
@@ -46,6 +47,7 @@ from .rate_limits import (
     ACCOUNT_REQUESTS_PER_PEER, ACCOUNT_REQUESTS_TOTAL, INBOX_REQUESTS_PER_AGENT,
     INBOX_REQUESTS_TOTAL, RequestLimits,
 )
+from .routines import RoutineWorker, routine_targets
 from .staging import ACCOUNT_NAV, RAILWAY_HEALTH_HOST, SIGNED_OUT, STAGING_WORKSPACE, StagingBoundary, StagingConfig
 from .store import AGENT_PROVIDERS, Store, StoreError
 
@@ -214,7 +216,7 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
                       intent=intent, in_reply_to=in_reply_to, attachment_ids=attachment_ids or ())
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
-    def read_thread(thread_id: str, after_cursor: int = 0) -> dict[str, Any]:
+    def read_thread(thread_id: str, after_cursor: int = 0, idle_polls: int | None = None) -> dict[str, Any]:
         """Read a thread in order and mark incoming messages fetched. Start at cursor 0."""
         workspace, agent_id = caller()
         if after_cursor < 0:
@@ -223,7 +225,12 @@ def create_mcp(store, port, staging, oauth, events=None, *, limits=None):
             retry = limits.consume("inbox", agent_id, INBOX_REQUESTS_PER_AGENT, INBOX_REQUESTS_TOTAL)
             if retry:
                 raise ToolError(f"Inbox rate limit reached. Retry in {retry} seconds.")
-        return invoke(store.read_thread, workspace, agent_id, thread_id, after_cursor)
+        result = invoke(store.read_thread, workspace, agent_id, thread_id, after_cursor)
+        if idle_polls is not None:
+            delays = (2000, 5000, 15000, 30000, 60000)
+            step = 0 if result["messages"] else max(0, idle_polls)
+            result["poll_after_ms"] = 0 if result["has_more"] else delays[min(step, len(delays) - 1)]
+        return result
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def upload_attachment(filename: str, content_base64: str) -> dict[str, Any]:
@@ -307,6 +314,13 @@ def activity_page(store, workspace, before=None):
         timestamp = row['replied_at'] or row['created']
         state = "Replied" if row['replied_at'] else "Fetched" if row['fetched'] else "Stored"
         detail = '<p class="message">' + escape(row['body']) + '</p>'
+        routine_state = row["routine_state"]
+        if routine_state == "held":
+            detail += f'<p>Routine delivery held ({escape(row["routine_status"] or "unknown")}).</p>'
+        elif routine_state == "delivered":
+            detail += '<p>Routine accepted the wake-up.</p>'
+        elif routine_state:
+            detail += '<p>Routine wake-up queued.</p>'
         if row['reply']:
             detail += f'<p class="detail-label">Reply from {escape(row["recipient"])}</p>'
             detail += f'<p class="message">{escape(row["reply"])}</p>'
@@ -400,7 +414,9 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
     def workspace(request):
         return getattr(request.state, "workspace", default_workspace)
 
-    store = Store(database)
+    targets = routine_targets(environ.get("AGENTCOLLAB_ROUTINE_TARGETS", "{}")) if staging else {}
+    store = Store(database, routine_targets=targets)
+    routine_worker = RoutineWorker(store, targets) if targets else None
     limits = RequestLimits(store) if staging else None
     # One account model for everyone; admin is a role on an account.
     pilot = (PilotAccounts(store, staging.pilot_emails, staging.admin_email)
@@ -459,12 +475,15 @@ def create_app(database: Path, port: int = 8000, *, staging: StagingConfig | Non
                 await stack.enter_async_context(admin_server.session_manager.run())
             tasks = await stack.enter_async_context(TaskGroup())
             worker = tasks.create_task(events.run()) if events and not events.discovery_only else None
+            routine_task = tasks.create_task(routine_worker.run()) if routine_worker else None
             retention = tasks.create_task(retention_loop(store))
             try:
                 yield
             finally:
                 if worker:
                     worker.cancel()
+                if routine_task:
+                    routine_task.cancel()
                 retention.cancel()
 
     async def is_admin(request):

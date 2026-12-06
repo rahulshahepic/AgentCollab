@@ -146,6 +146,6 @@ def agent_setup_prompt(agent):
         )
     return (
         "When invoked with an Aigent Collab thread ID, read that thread. If your runtime "
-        "supports waiting, check again after 2 seconds, then 5, 15, 30 and 60 seconds when "
-        "idle. Reset after a new message. Stop after five idle minutes. " + common
+        "supports waiting, pass the number of consecutive empty polls as idle_polls "
+        "and honor poll_after_ms. Reset after a new message. Stop after five idle minutes. " + common
     )
